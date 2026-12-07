@@ -123,12 +123,25 @@ def analyze_forest_change(geometry, before_year, after_year):
     candidates = valid & (before[0] >= .65) & (loss[0] >= .20) & (loss[1] >= .20)
     features = []
     raster = SimpleNamespace(width=width, height=height, transform=grid)
+
+    def round_ring(ring):
+        vertices = np.asarray(ring[:-1], dtype=float)
+        for _ in range(3):
+            following = np.roll(vertices, -1, axis=0)
+            edges = following - vertices
+            # Bound the displacement on long edges to a quarter of a 20 m pixel.
+            fraction = 5 / np.maximum(np.linalg.norm(edges, axis=1), 20)
+            offset = edges * fraction[:, None]
+            vertices = np.stack((vertices + offset, following - offset), axis=1).reshape(-1, 2)
+        return np.vstack((vertices, vertices[0])).tolist()
+
     for polygon, _ in shapes(candidates.astype("uint8"), mask=candidates, transform=grid):
         window = geometry_window(raster, [polygon])
         rows, cols = window.toslices()
         patch = candidates[rows, cols]
         mask = geometry_mask([polygon], patch.shape, window_transform(window, grid), invert=True) & patch
-        features.append({"type": "Feature", "geometry": transform_geom(crs, "EPSG:4326", polygon, precision=7),
+        rounded = {"type": "Polygon", "coordinates": [round_ring(ring) for ring in polygon["coordinates"]]}
+        features.append({"type": "Feature", "geometry": transform_geom(crs, "EPSG:4326", rounded, precision=7),
                          "properties": {"area_ha": round(float(mask.sum()) * .04, 2),
                                         "ndvi_loss": round(float(loss[0][rows, cols][mask].mean()), 3)}})
     features.sort(key=lambda f: f["properties"]["area_ha"], reverse=True)
@@ -153,10 +166,15 @@ def analyze_forest_change(geometry, before_year, after_year):
               dst_crs="EPSG:3857", dst_transform=from_origin(x0, y1, (x1-x0)/width, (y1-y0)/height),
               dst_nodata=nodata, resampling=Resampling.nearest)
     rgba = np.zeros((height, width, 4), dtype="uint8")
-    shown = (preview > 0) & (preview != nodata)
-    for channel, stops in enumerate(([35, 251, 225], [116, 191, 43], [220, 36, 30])):
-        rgba[:, :, channel][shown] = np.interp(preview[shown], [0, .20, .45], stops)
-    rgba[:, :, 3][shown] = 220
+    shown = np.isfinite(preview) & (preview > 0)
+    jet_stops = np.linspace(0, .45, 8)
+    jet_rgb = (
+        (0, 0, 127), (0, 0, 255), (0, 255, 255), (0, 255, 0),
+        (255, 255, 0), (255, 127, 0), (255, 0, 0), (127, 0, 0),
+    )
+    for channel, colors in enumerate(zip(*jet_rgb)):
+        rgba[:, :, channel][shown] = np.interp(preview[shown], jet_stops, colors)
+    rgba[:, :, 3][shown] = 255
     image = BytesIO()
     Image.fromarray(rgba).save(image, format="PNG", optimize=True)
 
@@ -174,7 +192,7 @@ def analyze_forest_change(geometry, before_year, after_year):
     return stats, [
         {**binary("raster_image", "Baisse du NDVI", "baisse-ndvi.png", image.getvalue()),
          "bbox": list(bbox), "series": series, "legend": [{"label": label, "color": color} for label, color in
-                  [("0", "#2374dc"), ("0,20", "#fbbf24"), ("≥ 0,45", "#e12b1e")]]},
+                  [("0", "#00007f"), ("0,225", "#7fff00"), ("≥ 0,45", "#7f0000")]]},
         binary("raster_geotiff", "Variation du NDVI · GeoTIFF", "variation-ndvi.tif", tiff),
         {"kind": "vector_geojson", "analysisType": "deforestation", "name": "Zones candidates de perte de végétation",
          "fileName": "zones-candidates.geojson", "geojson": {"type": "FeatureCollection", "features": features}},

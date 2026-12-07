@@ -46,7 +46,11 @@ class ForestChangeTests(TestCase):
                 stats, (png, tiff, vectors) = analyze_forest_change(polygon, 2023, 2025)
         self.assertGreater(stats["candidate_ha"], 100)
         self.assertEqual(stats["candidate_count"], 1)
-        props = vectors["geojson"]["features"][0]["properties"]
+        feature = vectors["geojson"]["features"][0]
+        ring = feature["geometry"]["coordinates"][0]
+        self.assertEqual(ring[0], ring[-1])
+        self.assertGreater(len(ring), 5)
+        props = feature["properties"]
         self.assertEqual(props["target_id"], "V001")
         self.assertAlmostEqual(props["area_ha"], stats["candidate_ha"], places=2)
         with MemoryFile(b64decode(tiff["contentBase64"])) as file, file.open() as dataset:
@@ -55,4 +59,5 @@ class ForestChangeTests(TestCase):
             self.assertAlmostEqual(float(dataset.read(1, masked=True).mean()), .537, places=2)
         with Image.open(BytesIO(b64decode(png["contentBase64"]))) as image:
             self.assertEqual(image.mode, "RGBA")
-            self.assertGreater(image.getchannel("A").getextrema()[1], 0)
+            self.assertEqual(image.getchannel("A").getextrema(), (255, 255))
+            self.assertIn((127, 0, 0, 255), image.getdata())

@@ -52,7 +52,7 @@ class MtumishiRealtimePublisher:
         )
         self.emit(run_id, "layer_ready", {"layer_id": layer_id, "type": "vector_geojson", "name": name, "opacity": opacity}, event_name="geojson_layer_ready")
 
-    def emit_raster_layer(self, run_id: str, layer_id: str, raster: Dict[str, Any], name: str, *, opacity: float = 0.85) -> None:
+    def emit_raster_layer(self, run_id: str, layer_id: str, raster: Dict[str, Any], name: str, *, opacity: float = 1.0) -> None:
         self.emit_layer(
             run_id,
             layer_id,

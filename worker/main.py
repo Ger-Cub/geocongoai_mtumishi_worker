@@ -152,10 +152,10 @@ def main() -> None:
                         "image_url": result["raster_overlay"].get("url"),
                         "bounds": result["raster_overlay"].get("bounds"),
                         "name": result["raster_overlay"].get("name"),
-                        "opacity": result["raster_overlay"].get("opacity", 0.85),
+                        "opacity": result["raster_overlay"].get("opacity", 1.0),
                     },
                     result["raster_overlay"].get("name", "Couche raster Mtumishi"),
-                    opacity=result["raster_overlay"].get("opacity", 0.85),
+                    opacity=result["raster_overlay"].get("opacity", 1.0),
                 )
 
             realtime.emit(run.id, "run_completed", {"status": "completed", "units_final": units_final, "summary": result.get("summary")}, event_name="run_completed")
