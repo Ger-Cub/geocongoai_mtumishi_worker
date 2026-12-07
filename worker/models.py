@@ -18,6 +18,7 @@ class WorkerConfig:
     default_runtime: str
     default_model_name: str
     workspaces: list[str]
+    openrouter_api_key: Optional[str] = None
 
 
 @dataclass

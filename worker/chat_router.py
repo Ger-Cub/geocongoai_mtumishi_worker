@@ -32,6 +32,10 @@ class ChatMessageResponse(BaseModel):
     steps: List[Dict[str, Any]] = Field(default_factory=list)
     qgis_scripts: List[str] = Field(default_factory=list)
     execution_ms: float = 0.0
+    used_model: Optional[str] = None
+    requested_model: Optional[str] = None
+    fallback: bool = False
+    attempts: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 @router.get("/health")
@@ -83,33 +87,40 @@ def fast_chat(req: ChatMessageRequest) -> ChatMessageResponse:
         except Exception as exc:
             logger.warning("Native conversational run failed: %s, falling back to LLM", exc)
 
-    # 3. Requête nécessitant le modèle IA (Gemini / Antigravity)
+    # 3. Requête nécessitant le modèle IA (Gemini / Antigravity ou OpenRouter)
     try:
         from geocongoai import Mtumishi
+        from geocongoai.mtumishi.runtimes.openrouter import is_openrouter_model
         config = load_config()
         model = req.model_name or config.default_model_name
         runtime_kwargs = {
             "model_name": model,
             "api_key": config.gemini_api_key,
+            "openrouter_api_key": config.openrouter_api_key,
             "workspaces": [],
         }
         mtumishi = Mtumishi(
-            runtime_type="antigravity",
+            runtime_type="openrouter" if is_openrouter_model(model) else "antigravity",
             qgis_rpc_port=config.qgis_rpc_port,
             runtime_kwargs=runtime_kwargs,
         )
         result = mtumishi.run(prompt)
         reply = result.summary or "Analyse terminée."
         exec_ms = round((time.time() - t0) * 1000, 2)
+        meta = getattr(result, "metadata", None) or {}
         return ChatMessageResponse(
             status="completed",
             reply=reply,
             summary=result.summary,
             is_conversational=is_conversational,
-            runtime_used="antigravity",
+            runtime_used=meta.get("runtime") or mtumishi.runtime_type,
             steps=getattr(result, "steps", []) or [],
             qgis_scripts=getattr(result, "qgis_scripts", []) or [],
             execution_ms=exec_ms,
+            used_model=meta.get("used_model") or getattr(mtumishi.runtime, "model_name", model),
+            requested_model=meta.get("requested_model") or model,
+            fallback=bool(meta.get("fallback", False)),
+            attempts=meta.get("attempts") or [],
         )
     except Exception as exc:
         logger.exception("Fast chat execution failed: %s", exc)

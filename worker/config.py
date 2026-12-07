@@ -46,6 +46,7 @@ def load_config() -> WorkerConfig:
         qgis_rpc_port=int(os.getenv("MTUMISHI_QGIS_RPC_PORT", "65534")),
         default_reserved_units=int(os.getenv("MTUMISHI_DEFAULT_RESERVED_UNITS", "12")),
         default_runtime=os.getenv("MTUMISHI_DEFAULT_RUNTIME", "antigravity"),
-        default_model_name=os.getenv("MTUMISHI_MODEL_NAME", "gemini-3.6-flash"),
+        default_model_name=os.getenv("MTUMISHI_MODEL_NAME", "openrouter/free"),
         workspaces=workspaces or ["."],
+        openrouter_api_key=os.getenv("OPENROUTER_API_KEY") or None,
     )

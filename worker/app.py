@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from worker.geospatial_rag.router import router as geospatial_router
 from worker.chat_router import router as chat_router
 from worker.agent_stream_router import router as agent_stream_router
+from worker.models_router import router as models_router
 
 logger = logging.getLogger("geocongoai.worker.app")
 
@@ -29,6 +30,7 @@ app.add_middleware(
 # Monter les routeurs
 app.include_router(agent_stream_router)
 app.include_router(chat_router)
+app.include_router(models_router)
 app.include_router(geospatial_router)
 
 
@@ -43,6 +45,8 @@ def root():
             "agent_health": "/api/v1/agent/health",
             "chat": "/api/v1/chat",
             "chat_health": "/api/v1/chat/health",
+            "models": "/api/v1/models",
+            "models_test": "/api/v1/models/test",
             "health": "/api/v1/geospatial-search/health",
             "text_search": "/api/v1/geospatial-search/text",
             "image_search": "/api/v1/geospatial-search/image",

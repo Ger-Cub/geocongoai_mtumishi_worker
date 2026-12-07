@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 from supabase import create_client
 
 from geocongoai import Mtumishi
+from geocongoai.mtumishi.runtimes.openrouter import is_openrouter_model
 from geocongoai.mtumishi.tools import GeoTool
 from worker.config import load_config
 from worker.forest_change import analyze_forest_change
@@ -57,23 +58,43 @@ def _sse_event(event: str, data: Dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False, default=str)}\n\n"
 
 
-def _get_or_create_session(session_id: str, runtime_type: str, model_name: str, api_key: str, qgis_rpc_port: int) -> Mtumishi:
+def _get_or_create_session(
+    session_id: str,
+    runtime_type: str,
+    model_name: str,
+    api_key: str,
+    qgis_rpc_port: int,
+    openrouter_api_key: Optional[str] = None,
+) -> Mtumishi:
     """Retrieve an existing Mtumishi instance with its memory or create a fresh one."""
+    expected_runtime = "openrouter" if (runtime_type != "native" and is_openrouter_model(model_name)) else runtime_type
+    previous_memory = None
+
     if session_id in _SESSIONS:
         inst = _SESSIONS.pop(session_id)
-        if inst.runtime_type == runtime_type:
+        if inst.runtime_type == expected_runtime:
+            if hasattr(inst.runtime, "model_name"):
+                inst.runtime.model_name = model_name
             _SESSIONS[session_id] = inst
             return inst
+        previous_memory = getattr(inst, "memory", None)
 
     runtime_kwargs: Dict[str, Any] = {"model_name": model_name}
-    if runtime_type != "native":
-        runtime_kwargs.update(api_key=api_key, workspaces=[])
+    if expected_runtime != "native":
+        runtime_kwargs.update(
+            api_key=api_key,
+            openrouter_api_key=openrouter_api_key,
+            workspaces=[],
+        )
 
     inst = Mtumishi(
-        runtime_type=runtime_type,
+        runtime_type=expected_runtime,
         qgis_rpc_port=qgis_rpc_port,
         runtime_kwargs=runtime_kwargs,
     )
+    if previous_memory is not None and hasattr(inst, "memory"):
+        for msg in getattr(previous_memory, "messages", []):
+            inst.memory.add_message(msg.get("role", "user"), msg.get("content", ""))
     # Strip desktop-only QGIS / dev tools for Web sessions
     if hasattr(inst, "registry") and hasattr(inst.registry, "_tools"):
         inst.registry._tools = {
@@ -399,7 +420,14 @@ async def stream_agent(
         # Full agentic streaming path
         pending_questions: List[Dict[str, Any]] = []
         pending_deliverables: List[Dict[str, Any]] = []
-        mtumishi = _get_or_create_session(session_id, "antigravity", model_name, config.gemini_api_key, config.qgis_rpc_port)
+        mtumishi = _get_or_create_session(
+            session_id,
+            "antigravity",
+            model_name,
+            config.gemini_api_key,
+            config.qgis_rpc_port,
+            openrouter_api_key=config.openrouter_api_key,
+        )
         _register_web_tools(mtumishi, geometry, pending_questions, pending_deliverables)
         ctx = build_context(context_dict)
 
@@ -411,10 +439,19 @@ async def stream_agent(
         )
 
         emitted_text = False
+        used_model = model_name
+        fallback_used = False
+        attempts: List[Dict[str, Any]] = []
         try:
             async for ev in mtumishi.stream(execution_prompt, context_override=ctx):
                 ev_type = ev.type.value if hasattr(ev.type, "value") else str(ev.type)
                 meta = ev.metadata or {}
+                if meta.get("used_model"):
+                    used_model = str(meta["used_model"])
+                if meta.get("fallback"):
+                    fallback_used = True
+                if isinstance(meta.get("attempts"), list):
+                    attempts = meta["attempts"]
 
                 if ev_type == "thought" and ev.content:
                     yield _sse_event("thought", {"content": ev.content})
@@ -447,7 +484,11 @@ async def stream_agent(
                     emitted_text = True
                     yield _sse_event("text", {"content": ev.content})
                 elif ev_type == "status" and ev.content:
-                    yield _sse_event("status", {"message": ev.content})
+                    status_payload: Dict[str, Any] = {"message": ev.content}
+                    for key in ("model", "used_model", "requested_model", "fallback", "attempts"):
+                        if key in meta:
+                            status_payload[key] = meta[key]
+                    yield _sse_event("status", status_payload)
                 elif ev_type == "error" and ev.content:
                     yield _sse_event("error", {"message": ev.content})
 
@@ -475,7 +516,11 @@ async def stream_agent(
 
         yield _sse_event("done", {
             "session_id": session_id,
-            "runtime_used": "antigravity",
+            "runtime_used": mtumishi.runtime_type,
+            "used_model": used_model,
+            "requested_model": model_name,
+            "fallback": fallback_used,
+            "attempts": attempts,
             "execution_ms": round((time.time() - t0) * 1000, 2),
         })
 
