@@ -83,19 +83,17 @@ def _get_or_create_session(
         previous_memory = getattr(inst, "memory", None)
 
     runtime_kwargs: Dict[str, Any] = {"model_name": model_name}
-    if expected_runtime != "native":
-        runtime_kwargs.update(
-            api_key=api_key,
-            openrouter_api_key=openrouter_api_key,
-            workspaces=[],
-        )
+    if expected_runtime == "antigravity":
+        runtime_kwargs.update(api_key=api_key, workspaces=[])
 
+    # The published SDK does not provide an OpenRouter runtime constructor.
+    # Initialize its planner and registry with the native runtime first.
     inst = Mtumishi(
-        runtime_type=expected_runtime,
+        runtime_type="native" if expected_runtime == "openrouter" else expected_runtime,
         qgis_rpc_port=qgis_rpc_port,
         runtime_kwargs=runtime_kwargs,
     )
-    if expected_runtime == "openrouter" and not isinstance(inst.runtime, OpenRouterRuntime):
+    if expected_runtime == "openrouter":
         inst.runtime = OpenRouterRuntime(
             model_name=model_name,
             api_key=openrouter_api_key,
@@ -431,16 +429,6 @@ async def stream_agent(
         # Full agentic streaming path
         pending_questions: List[Dict[str, Any]] = []
         pending_deliverables: List[Dict[str, Any]] = []
-        mtumishi = _get_or_create_session(
-            session_id,
-            "antigravity",
-            model_name,
-            config.gemini_api_key,
-            config.qgis_rpc_port,
-            openrouter_api_key=config.openrouter_api_key,
-        )
-        _register_web_tools(mtumishi, geometry, pending_questions, pending_deliverables)
-        ctx = build_context(context_dict)
 
         execution_prompt = (
             "[Contexte d'exécution : Application Web GeoCongo AI. Tu es exécuté sur la carte interactive Web. "
@@ -453,7 +441,19 @@ async def stream_agent(
         used_model = model_name
         fallback_used = False
         attempts: List[Dict[str, Any]] = []
+        runtime_used = runtime_type
         try:
+            mtumishi = _get_or_create_session(
+                session_id,
+                "antigravity",
+                model_name,
+                config.gemini_api_key,
+                config.qgis_rpc_port,
+                openrouter_api_key=config.openrouter_api_key,
+            )
+            _register_web_tools(mtumishi, geometry, pending_questions, pending_deliverables)
+            ctx = build_context(context_dict)
+            runtime_used = mtumishi.runtime_type
             async for ev in mtumishi.stream(execution_prompt, context_override=ctx):
                 ev_type = ev.type.value if hasattr(ev.type, "value") else str(ev.type)
                 meta = ev.metadata or {}
@@ -527,7 +527,7 @@ async def stream_agent(
 
         yield _sse_event("done", {
             "session_id": session_id,
-            "runtime_used": mtumishi.runtime_type,
+            "runtime_used": runtime_used,
             "used_model": used_model,
             "requested_model": model_name,
             "fallback": fallback_used,
