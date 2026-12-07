@@ -18,7 +18,10 @@ from pydantic import BaseModel, Field
 from supabase import create_client
 
 from geocongoai import Mtumishi
-from geocongoai.mtumishi.runtimes.openrouter import is_openrouter_model
+try:
+    from geocongoai.mtumishi.runtimes.openrouter import OpenRouterRuntime, is_openrouter_model
+except ImportError:
+    from worker.openrouter_client import OpenRouterRuntime, is_openrouter_model
 from geocongoai.mtumishi.tools import GeoTool
 from worker.config import load_config
 from worker.forest_change import analyze_forest_change
@@ -92,6 +95,14 @@ def _get_or_create_session(
         qgis_rpc_port=qgis_rpc_port,
         runtime_kwargs=runtime_kwargs,
     )
+    if expected_runtime == "openrouter" and not isinstance(inst.runtime, OpenRouterRuntime):
+        inst.runtime = OpenRouterRuntime(
+            model_name=model_name,
+            api_key=openrouter_api_key,
+            workspaces=[],
+        )
+        inst.runtime_type = "openrouter"
+        inst.planner.runtime = inst.runtime
     if previous_memory is not None and hasattr(inst, "memory"):
         for msg in getattr(previous_memory, "messages", []):
             inst.memory.add_message(msg.get("role", "user"), msg.get("content", ""))

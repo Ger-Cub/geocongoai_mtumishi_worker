@@ -91,9 +91,14 @@ def fast_chat(req: ChatMessageRequest) -> ChatMessageResponse:
     # 3. Requête nécessitant le modèle IA (Gemini / Antigravity ou OpenRouter)
     try:
         from geocongoai import Mtumishi
-        from geocongoai.mtumishi.runtimes.openrouter import is_openrouter_model
+        try:
+            from geocongoai.mtumishi.runtimes.openrouter import OpenRouterRuntime, is_openrouter_model
+        except ImportError:
+            from worker.openrouter_client import OpenRouterRuntime, is_openrouter_model
+
         config = load_config()
         model = req.model_name or config.default_model_name
+        use_openrouter = is_openrouter_model(model)
         runtime_kwargs = {
             "model_name": model,
             "api_key": config.gemini_api_key,
@@ -101,10 +106,18 @@ def fast_chat(req: ChatMessageRequest) -> ChatMessageResponse:
             "workspaces": [],
         }
         mtumishi = Mtumishi(
-            runtime_type="openrouter" if is_openrouter_model(model) else "antigravity",
+            runtime_type="openrouter" if use_openrouter else "antigravity",
             qgis_rpc_port=config.qgis_rpc_port,
             runtime_kwargs=runtime_kwargs,
         )
+        if use_openrouter and not isinstance(mtumishi.runtime, OpenRouterRuntime):
+            mtumishi.runtime = OpenRouterRuntime(
+                model_name=model,
+                api_key=config.openrouter_api_key,
+                workspaces=[],
+            )
+            mtumishi.runtime_type = "openrouter"
+            mtumishi.planner.runtime = mtumishi.runtime
         result = mtumishi.run(prompt)
         reply = result.summary or "Analyse terminée."
         exec_ms = round((time.time() - t0) * 1000, 2)

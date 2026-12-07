@@ -7,11 +7,18 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Query
 from pydantic import BaseModel, Field
 
-from geocongoai.mtumishi.runtimes.openrouter import (
-    fetch_openrouter_models,
-    is_openrouter_model,
-    test_openrouter_model,
-)
+try:
+    from geocongoai.mtumishi.runtimes.openrouter import (
+        fetch_openrouter_models,
+        is_openrouter_model,
+        test_openrouter_model,
+    )
+except ImportError:
+    from worker.openrouter_client import (
+        fetch_openrouter_models,
+        is_openrouter_model,
+        test_openrouter_model,
+    )
 from worker.config import load_config
 
 logger = logging.getLogger("geocongoai.worker.models")
