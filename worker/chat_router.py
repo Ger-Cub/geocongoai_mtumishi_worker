@@ -30,6 +30,7 @@ class ChatMessageResponse(BaseModel):
     is_conversational: bool = False
     runtime_used: str = "native"
     steps: List[Dict[str, Any]] = Field(default_factory=list)
+    thoughts: List[str] = Field(default_factory=list)
     qgis_scripts: List[str] = Field(default_factory=list)
     execution_ms: float = 0.0
     used_model: Optional[str] = None
@@ -108,6 +109,11 @@ def fast_chat(req: ChatMessageRequest) -> ChatMessageResponse:
         reply = result.summary or "Analyse terminée."
         exec_ms = round((time.time() - t0) * 1000, 2)
         meta = getattr(result, "metadata", None) or {}
+        thoughts = [
+            ev.content
+            for ev in (meta.get("events") or [])
+            if getattr(getattr(ev, "type", None), "value", None) == "thought" and getattr(ev, "content", "")
+        ]
         return ChatMessageResponse(
             status="completed",
             reply=reply,
@@ -115,6 +121,7 @@ def fast_chat(req: ChatMessageRequest) -> ChatMessageResponse:
             is_conversational=is_conversational,
             runtime_used=meta.get("runtime") or mtumishi.runtime_type,
             steps=getattr(result, "steps", []) or [],
+            thoughts=thoughts,
             qgis_scripts=getattr(result, "qgis_scripts", []) or [],
             execution_ms=exec_ms,
             used_model=meta.get("used_model") or getattr(mtumishi.runtime, "model_name", model),
