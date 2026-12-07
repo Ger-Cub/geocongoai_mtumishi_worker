@@ -23,6 +23,7 @@ from geocongoai.mtumishi.tools import GeoTool
 from worker.config import load_config
 from worker.forest_change import analyze_forest_change
 from worker.openrouter_client import OpenRouterRuntime, is_openrouter_model
+from worker.pekua import register_pekua_tools
 from worker.runtime import (
     QGIS_AREA_TOOL,
     build_context,
@@ -42,13 +43,6 @@ router = APIRouter(prefix="/api/v1/agent", tags=["mtumishi-agent-stream"])
 # Bounded in-memory session cache for multi-turn conversation memory
 _MAX_SESSIONS = 100
 _SESSIONS: OrderedDict[tuple[Optional[str], str], MtumishiMemory] = OrderedDict()
-
-
-class SupabaseUserClient(GeoCongoClient):
-    """Authorize SDK tool calls with the verified user's Supabase access token."""
-
-    def _get_headers(self) -> Dict[str, str]:
-        return {"Content-Type": "application/json", "Authorization": f"Bearer {self.api_key}"}
 
 
 class AgentStreamRequest(BaseModel):
@@ -126,6 +120,7 @@ def _register_web_tools(
     pending_deliverables: List[Dict[str, Any]],
 ) -> None:
     """Register web-compatible GeoTools (area, Sentinel-2, human-in-the-loop) on the agent."""
+    register_pekua_tools(mtumishi, allow_formation=bool(mtumishi.client and mtumishi.client.access_token))
     if isinstance(geometry, dict):
         mtumishi.register_tool(
             GeoTool(
@@ -413,7 +408,7 @@ async def stream_agent(
     tool_client = None
     if user_id and authorization:
         token = authorization.partition(" ")[2].strip()
-        tool_client = SupabaseUserClient(api_key=token, supabase_url=config.supabase_url)
+        tool_client = GeoCongoClient(access_token=token, supabase_url=config.supabase_url, timeout=120.0)
 
     session_id = req.session_id or str(uuid.uuid4())
     context_dict = req.context or {}

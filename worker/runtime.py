@@ -24,6 +24,7 @@ except ImportError:
 from worker.forest_change import analyze_forest_change
 from worker.study_report import build_study_report
 from worker.models import LeasedRun, WorkerConfig
+from worker.pekua import register_pekua_tools
 
 
 QGIS_AREA_TOOL = "qgis_headless_measure_area"
@@ -177,6 +178,7 @@ def execute_run(
             qgis_rpc_port=config.qgis_rpc_port,
             runtime_kwargs=runtime_kwargs,
         )
+        register_pekua_tools(mtumishi)
 
     # When running on the Web: remove all desktop QGIS and file-dev tools
     # so the agent never attempts QGIS actions or dev tools
