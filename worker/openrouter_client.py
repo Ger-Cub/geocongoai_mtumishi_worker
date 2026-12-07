@@ -9,7 +9,7 @@ import os
 import re
 import time
 from pathlib import Path
-from typing import Any, AsyncIterator, Dict, List, Optional
+from typing import Any, AsyncIterator, Callable, Dict, List, Optional
 
 import httpx
 
@@ -295,7 +295,7 @@ class OpenRouterRuntime(BaseRuntime):
             arguments["province"] = context.province
 
         try:
-            result = tool.handler(**arguments)
+            result = await asyncio.to_thread(tool.handler, **arguments)
             if inspect.isawaitable(result):
                 result = await result
             step_sink.append({
@@ -342,7 +342,7 @@ class OpenRouterRuntime(BaseRuntime):
         context: GeoSpatialContext,
         memory: MtumishiMemory,
         step_sink: List[Dict[str, Any]],
-        event_queue: Optional[List[GeoTraceEvent]] = None,
+        on_event: Optional[Callable[[GeoTraceEvent], None]] = None,
     ) -> Dict[str, Any]:
         tool_map = {t.name: t for t in tools}
         openai_tools = self._tools_to_openai_schema(tools) if tools else []
@@ -404,16 +404,16 @@ class OpenRouterRuntime(BaseRuntime):
                     reasoning_parts.append(tm.strip())
             content = re.sub(r"<think>.*?</think>", "", raw_content, flags=re.DOTALL | re.IGNORECASE).strip()
 
-            if event_queue is not None:
+            if on_event is not None:
                 for rp in reasoning_parts:
-                    event_queue.append(GeoTraceEvent.thought(rp))
+                    on_event(GeoTraceEvent.thought(rp))
 
             if tool_calls:
-                if event_queue is not None and content:
-                    event_queue.append(GeoTraceEvent.thought(content))
-                elif event_queue is not None and not reasoning_parts:
+                if on_event is not None and content:
+                    on_event(GeoTraceEvent.thought(content))
+                elif on_event is not None and not reasoning_parts:
                     tool_names = ", ".join((tc.get("function") or {}).get("name", "outil") for tc in tool_calls)
-                    event_queue.append(GeoTraceEvent.thought(f"Appel des outils : {tool_names}"))
+                    on_event(GeoTraceEvent.thought(f"Appel des outils : {tool_names}"))
 
                 messages.append({
                     "role": "assistant",
@@ -429,21 +429,23 @@ class OpenRouterRuntime(BaseRuntime):
                     except json.JSONDecodeError:
                         parsed_args = {}
 
-                    if event_queue is not None:
-                        event_queue.append(GeoTraceEvent.tool_call(tool=t_name, args=parsed_args))
+                    if on_event is not None:
+                        on_event(GeoTraceEvent.tool_call(tool=t_name, args=parsed_args))
 
                     tool_res = await self._execute_tool(
                         tool_map, t_name, raw_args, context, memory, step_sink
                     )
                     res_status = "error" if isinstance(tool_res, dict) and tool_res.get("status") == "error" else "success"
-                    if event_queue is not None:
-                        event_queue.append(GeoTraceEvent.tool_result(tool=t_name, result=tool_res, status=res_status))
+                    if on_event is not None:
+                        on_event(GeoTraceEvent.tool_result(tool=t_name, result=tool_res, status=res_status))
 
                     messages.append({
                         "role": "tool",
                         "tool_call_id": tc.get("id", t_name),
                         "content": json.dumps(tool_res, ensure_ascii=False, default=str),
                     })
+                if on_event:
+                    on_event(GeoTraceEvent.status("OpenRouter · analyse des résultats des outils…", model=candidate_id))
                 continue
 
             if not content:
@@ -459,9 +461,10 @@ class OpenRouterRuntime(BaseRuntime):
         tools: List[GeoTool],
         context: GeoSpatialContext,
         memory: MtumishiMemory,
+        on_event: Optional[Callable[[GeoTraceEvent], None]] = None,
     ) -> Dict[str, Any]:
         if not self.has_model_credentials():
-            res = self._fallback_runtime.run(prompt, tools, context, memory)
+            res = await asyncio.to_thread(self._fallback_runtime.run, prompt, tools, context, memory)
             res["summary"] = f"[Fallback NativeRuntime: OPENROUTER_API_KEY manquante] {res['summary']}"
             res.setdefault("metadata", {})
             res["metadata"]["runtime"] = "native-fallback"
@@ -469,15 +472,15 @@ class OpenRouterRuntime(BaseRuntime):
             return res
 
         requested_model = self.model_name or DEFAULT_OPENROUTER_MODEL
-        candidate_ids = [requested_model] + get_fallback_model_ids(requested_model, api_key=self.api_key, limit=5)
+        candidate_ids = [requested_model]
         initial_messages = self._build_initial_messages(prompt, context, memory)
 
         attempts: List[Dict[str, Any]] = []
-        step_sink: List[Dict[str, Any]] = []
 
         async with httpx.AsyncClient(timeout=60.0) as client:
             for candidate_id in candidate_ids:
-                candidate_events: List[GeoTraceEvent] = []
+                if on_event:
+                    on_event(GeoTraceEvent.status(f"OpenRouter · {candidate_id} prépare la réponse…", model=candidate_id))
                 candidate_steps: List[Dict[str, Any]] = []
                 try:
                     outcome = await self._run_candidate(
@@ -488,11 +491,10 @@ class OpenRouterRuntime(BaseRuntime):
                         context,
                         memory,
                         candidate_steps,
-                        event_queue=candidate_events,
+                        on_event=on_event,
                     )
                 except httpx.HTTPError as exc:
-                    attempts.append({"model": candidate_id, "status": 502, "error": str(exc)[:180]})
-                    continue
+                    outcome = {"status_code": 502, "error": str(exc)[:180]}
 
                 if outcome.get("ok"):
                     content = outcome["content"]
@@ -506,7 +508,6 @@ class OpenRouterRuntime(BaseRuntime):
                         "used_model": candidate_id,
                         "fallback": is_fallback,
                         "attempts": attempts,
-                        "events": candidate_events,
                     }
                     self.last_run_metadata = meta
                     return {
@@ -523,8 +524,15 @@ class OpenRouterRuntime(BaseRuntime):
                     "error": outcome.get("error", "Erreur inconnue"),
                 })
 
+                if candidate_id == requested_model:
+                    if on_event:
+                        on_event(GeoTraceEvent.status("OpenRouter · recherche d’un modèle de secours…"))
+                    candidate_ids.extend(await asyncio.to_thread(
+                        get_fallback_model_ids, requested_model, api_key=self.api_key, limit=5
+                    ))
+
         # Repli ultime vers NativeRuntime si tous les modèles OpenRouter ont échoué
-        res = self._fallback_runtime.run(prompt, tools, context, memory)
+        res = await asyncio.to_thread(self._fallback_runtime.run, prompt, tools, context, memory)
         last_err = attempts[-1]["error"] if attempts else "OpenRouter indisponible"
         res["summary"] = f"[Fallback NativeRuntime: {last_err}] {res['summary']}"
         meta = {
@@ -599,14 +607,28 @@ class OpenRouterRuntime(BaseRuntime):
             requested_model=requested_model,
         )
 
-        result = await self._execute_with_fallback(prompt, tools, context, memory)
+        events: asyncio.Queue[GeoTraceEvent | None] = asyncio.Queue()
+
+        async def execute() -> Dict[str, Any]:
+            try:
+                return await self._execute_with_fallback(prompt, tools, context, memory, events.put_nowait)
+            finally:
+                events.put_nowait(None)
+
+        task = asyncio.create_task(execute())
+        try:
+            while (event := await events.get()) is not None:
+                yield event
+            result = await task
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
         meta = result.get("metadata") or {}
         used_model = meta.get("used_model", requested_model)
         is_fallback = bool(meta.get("fallback", False))
         attempts = meta.get("attempts") or []
-
-        for ev in meta.get("events") or []:
-            yield ev
 
         if is_fallback:
             yield GeoTraceEvent.status(

@@ -17,14 +17,12 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from supabase import create_client
 
-from geocongoai import Mtumishi
-try:
-    from geocongoai.mtumishi.runtimes.openrouter import OpenRouterRuntime, is_openrouter_model
-except ImportError:
-    from worker.openrouter_client import OpenRouterRuntime, is_openrouter_model
+from geocongoai import GeoCongoClient, Mtumishi
+from geocongoai.mtumishi.memory import MtumishiMemory
 from geocongoai.mtumishi.tools import GeoTool
 from worker.config import load_config
 from worker.forest_change import analyze_forest_change
+from worker.openrouter_client import OpenRouterRuntime, is_openrouter_model
 from worker.runtime import (
     QGIS_AREA_TOOL,
     build_context,
@@ -43,7 +41,14 @@ router = APIRouter(prefix="/api/v1/agent", tags=["mtumishi-agent-stream"])
 
 # Bounded in-memory session cache for multi-turn conversation memory
 _MAX_SESSIONS = 100
-_SESSIONS: "OrderedDict[str, Mtumishi]" = OrderedDict()
+_SESSIONS: OrderedDict[tuple[Optional[str], str], MtumishiMemory] = OrderedDict()
+
+
+class SupabaseUserClient(GeoCongoClient):
+    """Authorize SDK tool calls with the verified user's Supabase access token."""
+
+    def _get_headers(self) -> Dict[str, str]:
+        return {"Content-Type": "application/json", "Authorization": f"Bearer {self.api_key}"}
 
 
 class AgentStreamRequest(BaseModel):
@@ -68,19 +73,14 @@ def _get_or_create_session(
     api_key: str,
     qgis_rpc_port: int,
     openrouter_api_key: Optional[str] = None,
+    *,
+    user_id: Optional[str] = None,
+    tool_client: Optional[GeoCongoClient] = None,
 ) -> Mtumishi:
-    """Retrieve an existing Mtumishi instance with its memory or create a fresh one."""
+    """Create a request-scoped agent with memory scoped to its verified owner."""
     expected_runtime = "openrouter" if (runtime_type != "native" and is_openrouter_model(model_name)) else runtime_type
-    previous_memory = None
-
-    if session_id in _SESSIONS:
-        inst = _SESSIONS.pop(session_id)
-        if inst.runtime_type == expected_runtime:
-            if hasattr(inst.runtime, "model_name"):
-                inst.runtime.model_name = model_name
-            _SESSIONS[session_id] = inst
-            return inst
-        previous_memory = getattr(inst, "memory", None)
+    session_key = (user_id, session_id)
+    previous_memory = _SESSIONS.get(session_key)
 
     runtime_kwargs: Dict[str, Any] = {"model_name": model_name}
     if expected_runtime == "antigravity":
@@ -89,6 +89,7 @@ def _get_or_create_session(
     # The published SDK does not provide an OpenRouter runtime constructor.
     # Initialize its planner and registry with the native runtime first.
     inst = Mtumishi(
+        client=tool_client,
         runtime_type="native" if expected_runtime == "openrouter" else expected_runtime,
         qgis_rpc_port=qgis_rpc_port,
         runtime_kwargs=runtime_kwargs,
@@ -101,9 +102,8 @@ def _get_or_create_session(
         )
         inst.runtime_type = "openrouter"
         inst.planner.runtime = inst.runtime
-    if previous_memory is not None and hasattr(inst, "memory"):
-        for msg in getattr(previous_memory, "messages", []):
-            inst.memory.add_message(msg.get("role", "user"), msg.get("content", ""))
+    if previous_memory is not None:
+        inst.memory = previous_memory
     # Strip desktop-only QGIS / dev tools for Web sessions
     if hasattr(inst, "registry") and hasattr(inst.registry, "_tools"):
         inst.registry._tools = {
@@ -112,7 +112,8 @@ def _get_or_create_session(
             if not name.startswith(("qgis_", "dev_"))
         }
 
-    _SESSIONS[session_id] = inst
+    _SESSIONS[session_key] = inst.memory
+    _SESSIONS.move_to_end(session_key)
     while len(_SESSIONS) > _MAX_SESSIONS:
         _SESSIONS.popitem(last=False)
     return inst
@@ -183,7 +184,7 @@ def _register_web_tools(
         )
     )
 
-    def _geocode_place(query: str, limit: int = 3) -> Dict[str, Any]:
+    def _geocode_place(query: str, limit: int = 3, *, publish_layer: bool = True) -> Dict[str, Any]:
         clean_query = (query or "").strip()
         if not clean_query:
             return {"status": "error", "error": "Le nom du lieu ne peut pas être vide."}
@@ -246,30 +247,31 @@ def _register_web_tools(
             return {"status": "not_found", "query": clean_query, "results": []}
 
         top = parsed_results[0]
-        features: List[Dict[str, Any]] = [
-            {
-                "type": "Feature",
-                "properties": {"name": top.get("display_name") or clean_query, "query": clean_query, "lat": top["lat"], "lon": top["lon"]},
-                "geometry": {"type": "Point", "coordinates": [top["lon"], top["lat"]]},
-            }
-        ]
-        if top.get("bbox"):
-            w, s, e, n = top["bbox"]
-            features.append({
-                "type": "Feature",
-                "properties": {"name": f"Emprise - {clean_query}", "bbox": top["bbox"]},
-                "geometry": {"type": "Polygon", "coordinates": [[[w, s], [e, s], [e, n], [w, n], [w, s]]]},
-            })
+        if publish_layer:
+            features: List[Dict[str, Any]] = [
+                {
+                    "type": "Feature",
+                    "properties": {"name": top.get("display_name") or clean_query, "query": clean_query, "lat": top["lat"], "lon": top["lon"]},
+                    "geometry": {"type": "Point", "coordinates": [top["lon"], top["lat"]]},
+                }
+            ]
+            if top.get("bbox"):
+                w, s, e, n = top["bbox"]
+                features.append({
+                    "type": "Feature",
+                    "properties": {"name": f"Emprise - {clean_query}", "bbox": top["bbox"]},
+                    "geometry": {"type": "Polygon", "coordinates": [[[w, s], [e, s], [e, n], [w, n], [w, s]]]},
+                })
 
-        pending_deliverables.append({
-            "id": f"geocode-{uuid.uuid4().hex[:8]}",
-            "kind": "vector_layer",
-            "title": f"Localisation : {clean_query}",
-            "format": "geojson",
-            "displayable": True,
-            "geojson": {"type": "FeatureCollection", "features": features},
-            "bbox": top.get("bbox"),
-        })
+            pending_deliverables.append({
+                "id": f"geocode-{uuid.uuid4().hex[:8]}",
+                "kind": "vector_geojson",
+                "name": f"Localisation : {clean_query}",
+                "format": "geojson",
+                "displayable": True,
+                "geojson": {"type": "FeatureCollection", "features": features},
+                "bbox": top.get("bbox"),
+            })
 
         return {
             "status": "success",
@@ -285,7 +287,7 @@ def _register_web_tools(
     mtumishi.register_tool(
         GeoTool(
             name="geocode_place",
-            description="Convertit un nom de lieu, ville, mine, province ou adresse (ex: 'Kolwezi', 'Goma', 'Parc des Virunga') en coordonnées géographiques (latitude, longitude, bbox) et l'affiche sur la carte.",
+            description="Convertit un nom de lieu, ville, mine, province ou adresse (ex: 'Kolwezi', 'Goma', 'Parc des Virunga') en coordonnées géographiques (latitude, longitude, bbox). Pour une demande de zoom ou de recentrage, utiliser zoom_to_place.",
             parameters={
                 "type": "object",
                 "properties": {
@@ -295,6 +297,28 @@ def _register_web_tools(
                 "required": ["query"],
             },
             handler=_geocode_place,
+        )
+    )
+
+
+    def _zoom_to_place(query: str) -> Dict[str, Any]:
+        result = _geocode_place(query, limit=1, publish_layer=False)
+        if result["status"] == "success":
+            result["message"] = "Commande de zoom transmise à la carte. Le déplacement est exécuté par le navigateur."
+        return result
+
+    mtumishi.register_tool(
+        GeoTool(
+            name="zoom_to_place",
+            description="À utiliser quand l’utilisateur demande de zoomer, centrer ou aller sur un lieu dans la carte interactive. Géocode le lieu et transmet la commande au navigateur. Confirmer l’envoi de la commande, sans prétendre avoir vérifié le déplacement.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Nom du lieu, avec la province ou le pays si nécessaire"},
+                },
+                "required": ["query"],
+            },
+            handler=_zoom_to_place,
         )
     )
 
@@ -322,16 +346,15 @@ def _extract_deliverables(result_payload: Any, extra_layers: List[Dict[str, Any]
 def _verify_supabase_jwt(authorization: Optional[str], supabase_url: str, service_key: str) -> Optional[str]:
     """Validate Supabase Bearer JWT and return user_id when auth is enforced or token is present."""
     require_auth = os.getenv("MTUMISHI_REQUIRE_AUTH", "0").lower() in ("1", "true", "yes")
-    if not authorization or not authorization.startswith("Bearer "):
+    if not authorization:
         if require_auth:
             raise HTTPException(status_code=401, detail="Authentification Supabase requise (Bearer token manquant)")
         return None
 
-    token = authorization.split(" ", 1)[1].strip()
-    if not token:
-        if require_auth:
-            raise HTTPException(status_code=401, detail="Jeton Bearer invalide")
-        return None
+    scheme, _, token = authorization.partition(" ")
+    token = token.strip()
+    if scheme.lower() != "bearer" or not token:
+        raise HTTPException(status_code=401, detail="Jeton Bearer invalide")
 
     try:
         client = create_client(supabase_url, service_key)
@@ -339,15 +362,9 @@ def _verify_supabase_jwt(authorization: Optional[str], supabase_url: str, servic
         user = getattr(user_resp, "user", None)
         if user and getattr(user, "id", None):
             return str(user.id)
-        if require_auth:
-            raise HTTPException(status_code=401, detail="Session Supabase expirée ou invalide")
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.warning("Supabase JWT validation error: %s", exc)
-        if require_auth:
-            raise HTTPException(status_code=401, detail="Impossible de valider la session Supabase")
-    return None
+    except Exception:
+        logger.warning("Supabase JWT validation failed")
+    raise HTTPException(status_code=401, detail="Session Supabase expirée ou invalide")
 
 
 def _split_layers_and_artifacts(items: List[Dict[str, Any]]) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
@@ -357,9 +374,11 @@ def _split_layers_and_artifacts(items: List[Dict[str, Any]]) -> tuple[List[Dict[
     for item in items:
         if not isinstance(item, dict):
             continue
-        kind = str(item.get("kind") or "")
+        kind = str(item.get("kind") or item.get("layer_type") or "")
+        if kind == "vector_layer" or isinstance(item.get("geojson"), dict):
+            kind = "vector_geojson"
         if kind in ("vector_geojson", "raster_image"):
-            layers.append(item)
+            layers.append({**item, "kind": kind})
         if item.get("url") or item.get("contentBase64") or item.get("geojson") or kind == "file":
             artifacts.append({
                 "id": item.get("id") or str(uuid.uuid4()),
@@ -390,7 +409,11 @@ async def stream_agent(
         raise HTTPException(status_code=400, detail="Prompt vide")
 
     config = load_config()
-    user_id = _verify_supabase_jwt(authorization, config.supabase_url, config.supabase_service_role_key)
+    user_id = await asyncio.to_thread(_verify_supabase_jwt, authorization, config.supabase_url, config.supabase_service_role_key)
+    tool_client = None
+    if user_id and authorization:
+        token = authorization.partition(" ")[2].strip()
+        tool_client = SupabaseUserClient(api_key=token, supabase_url=config.supabase_url)
 
     session_id = req.session_id or str(uuid.uuid4())
     context_dict = req.context or {}
@@ -404,7 +427,6 @@ async def stream_agent(
         t0 = time.time()
         yield _sse_event("status", {
             "session_id": session_id,
-            "user_id": user_id,
             "runtime": runtime_type,
             "message": "Connexion à Mtumishi AI...",
         })
@@ -412,7 +434,10 @@ async def stream_agent(
         # Fast path for greetings / help / identity (< 50ms)
         if runtime_type == "native":
             try:
-                mtumishi = _get_or_create_session(session_id, "native", model_name, config.gemini_api_key, config.qgis_rpc_port)
+                mtumishi = _get_or_create_session(
+                    session_id, "native", model_name, config.gemini_api_key, config.qgis_rpc_port,
+                    user_id=user_id, tool_client=tool_client,
+                )
                 ctx = build_context(context_dict)
                 result = mtumishi.run(prompt, context_override=ctx)
                 text = result.summary or "Bonjour ! 😊 Comment puis-je vous aider aujourd'hui ?"
@@ -433,6 +458,7 @@ async def stream_agent(
         execution_prompt = (
             "[Contexte d'exécution : Application Web GeoCongo AI. Tu es exécuté sur la carte interactive Web. "
             "Tu peux utiliser les outils disponibles (Pekua, Gundua, STAC, qgis_headless_measure_area, sentinel2_forest_change, ask_user_confirmation). "
+            "Pour recentrer la carte sur un lieu à la demande de l’utilisateur, utilise zoom_to_place. "
             "Si une emprise est ambiguë ou une opération est coûteuse, pose une question via ask_user_confirmation.]\n\n"
             + prompt
         )
@@ -450,10 +476,15 @@ async def stream_agent(
                 config.gemini_api_key,
                 config.qgis_rpc_port,
                 openrouter_api_key=config.openrouter_api_key,
+                user_id=user_id,
+                tool_client=tool_client,
             )
             _register_web_tools(mtumishi, geometry, pending_questions, pending_deliverables)
             ctx = build_context(context_dict)
             runtime_used = mtumishi.runtime_type
+            first_new_step = len(mtumishi.memory.steps)
+            zoom_result_sent = False
+            streamed_deliverables: List[Dict[str, Any]] = []
             async for ev in mtumishi.stream(execution_prompt, context_override=ctx):
                 ev_type = ev.type.value if hasattr(ev.type, "value") else str(ev.type)
                 meta = ev.metadata or {}
@@ -478,6 +509,8 @@ async def stream_agent(
                     err = tool_failure(res)
                     status = "error" if err else (meta.get("status") or "success")
                     yield _sse_event("tool_result", {"tool": tool_name, "status": status, "result": res, "error": err})
+                    if tool_name == "zoom_to_place" and status == "success":
+                        zoom_result_sent = True
 
                     if pending_questions:
                         q_payload = pending_questions.pop(0)
@@ -486,6 +519,7 @@ async def stream_agent(
                     deliverables = _extract_deliverables(res, pending_deliverables)
                     pending_deliverables.clear()
                     if deliverables:
+                        streamed_deliverables.extend(deliverables)
                         layers, artifacts = _split_layers_and_artifacts(deliverables)
                         for layer in layers:
                             yield _sse_event("layer", layer)
@@ -503,20 +537,26 @@ async def stream_agent(
                 elif ev_type == "error" and ev.content:
                     yield _sse_event("error", {"message": ev.content})
 
-            # Recover any tool outputs recorded in MtumishiMemory if the SDK skipped tool_result frames
-            mem_steps = getattr(getattr(mtumishi, "memory", None), "steps", None) or []
-            for mstep in mem_steps:
-                t_name = mstep.get("tool") if isinstance(mstep, dict) else getattr(mstep, "tool_name", None)
-                t_res = mstep.get("result") if isinstance(mstep, dict) else getattr(mstep, "result", None)
-                if t_name and not str(t_name).startswith("dev_"):
-                    deliverables = _extract_deliverables(t_res, pending_deliverables)
-                    pending_deliverables.clear()
-                    if deliverables:
-                        layers, artifacts = _split_layers_and_artifacts(deliverables)
-                        for layer in layers:
-                            yield _sse_event("layer", layer)
-                        for artifact in artifacts:
-                            yield _sse_event("artifact", artifact)
+            # Recover outputs from this request if the SDK omitted tool result events.
+            recovered_deliverables = list(pending_deliverables)
+            recovered_zoom = None
+            for step in mtumishi.memory.steps[first_new_step:]:
+                tool_name = step.get("tool") if isinstance(step, dict) else step.tool_name
+                result = step.get("result") if isinstance(step, dict) else step.result
+                if not tool_name or tool_name.startswith("dev_"):
+                    continue
+                recovered_deliverables.extend(_extract_deliverables(result, []))
+                if tool_name == "zoom_to_place" and isinstance(result, dict) and result.get("status") == "success":
+                    recovered_zoom = result
+            if recovered_zoom is not None and not zoom_result_sent:
+                yield _sse_event("tool_result", {"tool": "zoom_to_place", "status": "success", "result": recovered_zoom})
+            layers, artifacts = _split_layers_and_artifacts(
+                [item for item in recovered_deliverables if item not in streamed_deliverables]
+            )
+            for layer in layers:
+                yield _sse_event("layer", layer)
+            for artifact in artifacts:
+                yield _sse_event("artifact", artifact)
         except asyncio.CancelledError:
             logger.info("Client disconnected from SSE stream session=%s", session_id)
             return
