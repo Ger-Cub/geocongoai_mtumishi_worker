@@ -40,6 +40,11 @@ router = APIRouter(prefix="/api/v1/agent", tags=["mtumishi-agent-stream"])
 
 # Bounded in-memory session cache for multi-turn conversation memory
 _MAX_SESSIONS = 100
+_HEARTBEAT_SECONDS = 20
+_PROGRESS_TIMEOUT_SECONDS = 150
+_EXECUTION_TIMEOUT_SECONDS = 600
+_FREE_ROUTER_MODEL = "openrouter/free"
+_LAST_RESORT_MODEL = "gemini-2.5-flash"
 _SESSIONS: OrderedDict[tuple[Optional[str], str], MtumishiMemory] = OrderedDict()
 
 
@@ -56,6 +61,51 @@ class AgentStreamRequest(BaseModel):
 def _sse_event(event: str, data: Dict[str, Any]) -> str:
     """Format a single Server-Sent Event frame."""
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False, default=str)}\n\n"
+
+
+async def _with_heartbeats(events):
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _EXECUTION_TIMEOUT_SECONDS
+    queue = asyncio.Queue(maxsize=1)
+    consumed = asyncio.Event()
+    finished = object()
+
+    async def produce():
+        async with aclosing(events):
+            try:
+                async for event in events:
+                    await queue.put(event)
+                    await consumed.wait()
+                    consumed.clear()
+            except Exception as exc:
+                await queue.put(exc)
+            else:
+                await queue.put(finished)
+
+    producer = asyncio.create_task(produce())
+    try:
+        while True:
+            progress_deadline = min(deadline, loop.time() + _PROGRESS_TIMEOUT_SECONDS)
+            while True:
+                remaining = progress_deadline - loop.time()
+                if remaining <= 0:
+                    raise TimeoutError
+                try:
+                    event = await asyncio.wait_for(queue.get(), min(_HEARTBEAT_SECONDS, remaining))
+                    break
+                except asyncio.TimeoutError:
+                    if loop.time() >= progress_deadline:
+                        raise TimeoutError
+                    yield None
+            if event is finished:
+                return
+            if isinstance(event, Exception):
+                raise event
+            yield event
+            consumed.set()
+    finally:
+        producer.cancel()
+        await asyncio.gather(producer, return_exceptions=True)
 
 
 async def _stream_with_tool_results(agent, prompt, context):
@@ -471,7 +521,9 @@ async def stream_agent(
             "Pour une analyse géographique, localise la zone seulement si l’emprise manque, puis appelle l’analyse adaptée. "
             "Pour de nouveaux glissements, utilise l’analyse Gundua de glissements. "
             "Une recherche de scènes, des indices génériques ou une prédiction lithologique ne prouvent pas un glissement. "
-            "Ne répète pas un appel identique qui a échoué. En cas d’échec, indique l’étape bloquée et ce qui manque. "
+            "Ne répète pas un appel identique qui a échoué. "
+            "Si un outil échoue, termine avec les sources et couches confirmées quand elles restent utiles. "
+            "Précise ce qui manque et signale explicitement toute étape indispensable bloquée. "
             "Ne présente jamais une analyse, une carte ou une détection comme réalisée sans résultat d’outil qui la confirme. "
             "Utilise zoom_to_place uniquement si une carte interactive est ouverte et que l’utilisateur demande un recentrage. "
             "Si une emprise est ambiguë ou une opération est coûteuse, pose une question via ask_user_confirmation.]\n\n"
@@ -495,26 +547,55 @@ async def stream_agent(
         attempts: List[Dict[str, Any]] = []
         runtime_used = runtime_type
         try:
-            mtumishi = _get_or_create_session(
-                session_id,
-                runtime_type,
-                model_name,
-                config.gemini_api_key,
-                config.qgis_rpc_port,
-                openrouter_api_key=config.openrouter_api_key,
-                user_id=user_id,
-                tool_client=tool_client,
-            )
-            _register_web_tools(mtumishi, geometry, pending_questions, pending_deliverables)
-            if context_dict.get("source") == "chat":
-                mtumishi.registry._tools.pop("zoom_to_place", None)
+            def create_agent(selected_model):
+                agent = _get_or_create_session(
+                    session_id,
+                    runtime_type,
+                    selected_model,
+                    config.gemini_api_key,
+                    config.qgis_rpc_port,
+                    openrouter_api_key=config.openrouter_api_key,
+                    user_id=user_id,
+                    tool_client=tool_client,
+                )
+                _register_web_tools(agent, geometry, pending_questions, pending_deliverables)
+                if context_dict.get("source") == "chat":
+                    agent.registry._tools.pop("zoom_to_place", None)
+                return agent
+
+            mtumishi = create_agent(model_name)
             ctx = build_context(context_dict)
             runtime_used = mtumishi.runtime_type
             first_new_step = len(mtumishi.memory.steps)
             zoom_result_sent = False
             streamed_deliverables: List[Dict[str, Any]] = []
-            events = _stream_with_tool_results(mtumishi, execution_prompt, ctx)
-            async for ev in events:
+
+            async def run_models():
+                nonlocal mtumishi, runtime_used, used_model, fallback_used
+                can_fallback = model_name == _FREE_ROUTER_MODEL
+                async with aclosing(_stream_with_tool_results(mtumishi, execution_prompt, ctx)) as primary:
+                    async for event in primary:
+                        if event.type.value in {"tool_call", "tool_result", "text"}:
+                            can_fallback = False
+                        if (
+                            event.type.value == "error" and can_fallback and not pending_questions
+                            and len(mtumishi.memory.steps) == first_new_step
+                        ):
+                            break
+                        yield event
+                    else:
+                        return
+
+                fallback_used = True
+                used_model = _LAST_RESORT_MODEL
+                mtumishi = create_agent(used_model)
+                runtime_used = mtumishi.runtime_type
+                async with aclosing(_stream_with_tool_results(mtumishi, execution_prompt, ctx)) as fallback:
+                    async for event in fallback:
+                        yield event
+
+            async def relay_event(ev):
+                nonlocal emitted_text, used_model, fallback_used, attempts, zoom_result_sent
                 ev_type = ev.type.value if hasattr(ev.type, "value") else str(ev.type)
                 meta = ev.metadata or {}
                 if meta.get("used_model"):
@@ -533,7 +614,7 @@ async def stream_agent(
                 elif ev_type == "tool_result":
                     tool_name = str(meta.get("tool") or "tool")
                     if tool_name.startswith("dev_"):
-                        continue
+                        return
                     res = meta.get("result")
                     err = tool_failure(res) or (str(res)[:500] if meta.get("status") in ("error", "failed") and isinstance(res, str) else None)
                     status = "error" if err else (meta.get("status") or "success")
@@ -562,9 +643,22 @@ async def stream_agent(
                 elif ev_type == "error" and ev.content:
                     yield _sse_event("error", {"message": ev.content})
 
-                if pending_questions:
-                    await events.aclose()
-                    break
+            try:
+                async with aclosing(_with_heartbeats(run_models())) as events:
+                    async for ev in events:
+                        if ev is None:
+                            yield _sse_event("heartbeat", {})
+                            continue
+                        async for frame in relay_event(ev):
+                            yield frame
+                        if pending_questions:
+                            break
+            except TimeoutError:
+                logger.warning("Mtumishi SSE execution timed out session=%s model=%s", session_id, used_model)
+                yield _sse_event("error", {"message": "Le délai d’exécution de Mtumishi est dépassé."})
+            except Exception:
+                logger.exception("Error during Mtumishi execution session=%s", session_id)
+                yield _sse_event("error", {"message": "L’exécution de Mtumishi a été interrompue."})
 
             if pending_questions:
                 yield _sse_event("question", pending_questions[0])
