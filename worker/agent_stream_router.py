@@ -34,11 +34,6 @@ from worker.runtime import (
     tool_failure,
 )
 
-try:
-    from geocongoai.mtumishi.runtimes.native import _detect_conversational_intent
-except ImportError:
-    _detect_conversational_intent = lambda _prompt: False
-
 logger = logging.getLogger("geocongoai.worker.agent_stream")
 
 router = APIRouter(prefix="/api/v1/agent", tags=["mtumishi-agent-stream"])
@@ -455,9 +450,7 @@ async def stream_agent(
     session_id = req.session_id or str(uuid.uuid4())
     context_dict = req.context or {}
     geometry = context_dict.get("geometry") if isinstance(context_dict, dict) else None
-    is_conversational = bool(_detect_conversational_intent(prompt))
-
-    runtime_type = "native" if (req.runtime == "native" or (req.runtime == "auto" and is_conversational)) else "antigravity"
+    runtime_type = "antigravity"
     model_name = req.model_name or config.default_model_name
 
     async def event_generator() -> AsyncIterator[str]:
@@ -467,26 +460,6 @@ async def stream_agent(
             "runtime": runtime_type,
             "message": "Connexion à Mtumishi AI...",
         })
-
-        # Fast path for greetings / help / identity (< 50ms)
-        if runtime_type == "native":
-            try:
-                mtumishi = _get_or_create_session(
-                    session_id, "native", model_name, config.gemini_api_key, config.qgis_rpc_port,
-                    user_id=user_id, tool_client=tool_client,
-                )
-                ctx = build_context(context_dict)
-                result = mtumishi.run(prompt, context_override=ctx)
-                text = result.summary or "Bonjour ! 😊 Comment puis-je vous aider aujourd'hui ?"
-                yield _sse_event("text", {"content": text})
-                yield _sse_event("done", {
-                    "session_id": session_id,
-                    "runtime_used": "native",
-                    "execution_ms": round((time.time() - t0) * 1000, 2),
-                })
-                return
-            except Exception as exc:
-                logger.warning("Native stream fast-path failed: %s", exc)
 
         # Full agentic streaming path
         pending_questions: List[Dict[str, Any]] = []
@@ -524,7 +497,7 @@ async def stream_agent(
         try:
             mtumishi = _get_or_create_session(
                 session_id,
-                "antigravity",
+                runtime_type,
                 model_name,
                 config.gemini_api_key,
                 config.qgis_rpc_port,

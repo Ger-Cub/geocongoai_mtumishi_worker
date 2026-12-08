@@ -65,36 +65,10 @@ def fast_chat(req: ChatMessageRequest) -> ChatMessageResponse:
     except Exception:
         pass
 
-    # 2. Si conversationnel ou mode forcé 'native', réponse ultra-rapide (< 50ms)
-    should_use_native = (req.runtime == "native") or (req.runtime == "auto" and is_conversational)
+    from worker.openrouter_client import MODEL_UNAVAILABLE_MESSAGE, OpenRouterRuntime, is_openrouter_model
 
-    if should_use_native:
-        try:
-            from geocongoai import Mtumishi
-            mtumishi = Mtumishi(runtime_type="native")
-            result = mtumishi.run(prompt)
-            reply = result.summary or "Bonjour ! Comment puis-je vous aider aujourd'hui ?"
-            exec_ms = round((time.time() - t0) * 1000, 2)
-            return ChatMessageResponse(
-                status="completed",
-                reply=reply,
-                summary=result.summary,
-                is_conversational=True,
-                runtime_used="native",
-                steps=[],
-                qgis_scripts=[],
-                execution_ms=exec_ms,
-            )
-        except Exception as exc:
-            logger.warning("Native conversational run failed: %s, falling back to LLM", exc)
-
-    # 3. Requête nécessitant le modèle IA (Gemini / Antigravity ou OpenRouter)
     try:
         from geocongoai import Mtumishi
-        try:
-            from geocongoai.mtumishi.runtimes.openrouter import OpenRouterRuntime, is_openrouter_model
-        except ImportError:
-            from worker.openrouter_client import OpenRouterRuntime, is_openrouter_model
 
         config = load_config()
         model = req.model_name or config.default_model_name
@@ -106,11 +80,11 @@ def fast_chat(req: ChatMessageRequest) -> ChatMessageResponse:
             "workspaces": [],
         }
         mtumishi = Mtumishi(
-            runtime_type="openrouter" if use_openrouter else "antigravity",
+            runtime_type="native" if use_openrouter else "antigravity",
             qgis_rpc_port=config.qgis_rpc_port,
             runtime_kwargs=runtime_kwargs,
         )
-        if use_openrouter and not isinstance(mtumishi.runtime, OpenRouterRuntime):
+        if use_openrouter:
             mtumishi.runtime = OpenRouterRuntime(
                 model_name=model,
                 api_key=config.openrouter_api_key,
@@ -119,6 +93,8 @@ def fast_chat(req: ChatMessageRequest) -> ChatMessageResponse:
             mtumishi.runtime_type = "openrouter"
             mtumishi.planner.runtime = mtumishi.runtime
         result = mtumishi.run(prompt)
+        if getattr(result.status, "value", result.status) in ("error", "failed"):
+            raise HTTPException(status_code=503, detail=MODEL_UNAVAILABLE_MESSAGE)
         reply = result.summary or "Analyse terminée."
         exec_ms = round((time.time() - t0) * 1000, 2)
         meta = getattr(result, "metadata", None) or {}
@@ -142,23 +118,8 @@ def fast_chat(req: ChatMessageRequest) -> ChatMessageResponse:
             fallback=bool(meta.get("fallback", False)),
             attempts=meta.get("attempts") or [],
         )
-    except Exception as exc:
-        logger.exception("Fast chat execution failed: %s", exc)
-        # Fallback de secours gracieux en natif
-        try:
-            from geocongoai import Mtumishi
-            mtumishi = Mtumishi(runtime_type="native")
-            res = mtumishi.run(prompt)
-            exec_ms = round((time.time() - t0) * 1000, 2)
-            return ChatMessageResponse(
-                status="completed",
-                reply=res.summary or "Service temporairement en mode dégradé.",
-                summary=res.summary,
-                is_conversational=True,
-                runtime_used="native-fallback",
-                steps=[],
-                qgis_scripts=[],
-                execution_ms=exec_ms,
-            )
-        except Exception:
-            raise HTTPException(status_code=500, detail=f"Erreur Mtumishi: {exc}")
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Fast chat execution failed")
+        raise HTTPException(status_code=503, detail=MODEL_UNAVAILABLE_MESSAGE)

@@ -17,10 +17,15 @@ from geocongoai.mtumishi.context import GeoSpatialContext
 from geocongoai.mtumishi.events import GeoTraceEvent
 from geocongoai.mtumishi.memory import MtumishiMemory
 from geocongoai.mtumishi.runtimes.base import BaseRuntime
-from geocongoai.mtumishi.runtimes.native import NativeRuntime
 from geocongoai.mtumishi.tools import GeoTool
 
 logger = logging.getLogger("geocongoai.mtumishi.openrouter")
+
+MODEL_UNAVAILABLE_MESSAGE = (
+    "Le modèle sélectionné est temporairement indisponible. "
+    "Connectez-vous pour accéder à davantage de modèles ou choisissez un autre modèle."
+)
+
 
 OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
 OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
@@ -205,20 +210,18 @@ def _extract_error_message(response: httpx.Response) -> str:
 
 
 class OpenRouterRuntime(BaseRuntime):
-    """Runtime agentique utilisant OpenRouter avec basculement automatique sur modèle gratuit."""
+    """Runtime agentique utilisant OpenRouter avec le modèle choisi par l’utilisateur."""
 
     def __init__(
         self,
         model_name: Optional[str] = None,
         api_key: Optional[str] = None,
         workspaces: Optional[List[str]] = None,
-        fallback_runtime: Optional[BaseRuntime] = None,
         max_tokens: int = 2048,
         max_tool_rounds: int = 8,
         **_: Any,
     ):
         self.workspaces = workspaces or [os.getcwd()]
-        self._fallback_runtime = fallback_runtime or NativeRuntime()
         self.max_tokens = max_tokens
         self.max_tool_rounds = max_tool_rounds
         dotenv_roots = [os.getcwd(), *self.workspaces]
@@ -455,7 +458,7 @@ class OpenRouterRuntime(BaseRuntime):
 
         return {"ok": False, "status_code": 502, "error": "Nombre maximal de tours d'outils atteint."}
 
-    async def _execute_with_fallback(
+    async def _execute(
         self,
         prompt: str,
         tools: List[GeoTool],
@@ -463,88 +466,33 @@ class OpenRouterRuntime(BaseRuntime):
         memory: MtumishiMemory,
         on_event: Optional[Callable[[GeoTraceEvent], None]] = None,
     ) -> Dict[str, Any]:
+        model = self.model_name or DEFAULT_OPENROUTER_MODEL
+        metadata = {"runtime": "openrouter", "requested_model": model, "used_model": model}
+        self.last_run_metadata = metadata
+        steps: List[Dict[str, Any]] = []
         if not self.has_model_credentials():
-            res = await asyncio.to_thread(self._fallback_runtime.run, prompt, tools, context, memory)
-            res["summary"] = f"[Fallback NativeRuntime: OPENROUTER_API_KEY manquante] {res['summary']}"
-            res.setdefault("metadata", {})
-            res["metadata"]["runtime"] = "native-fallback"
-            self.last_run_metadata = res["metadata"]
-            return res
-
-        requested_model = self.model_name or DEFAULT_OPENROUTER_MODEL
-        candidate_ids = [requested_model]
-        initial_messages = self._build_initial_messages(prompt, context, memory)
-
-        attempts: List[Dict[str, Any]] = []
-
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            for candidate_id in candidate_ids:
-                if on_event:
-                    on_event(GeoTraceEvent.status(f"OpenRouter · {candidate_id} prépare la réponse…", model=candidate_id))
-                candidate_steps: List[Dict[str, Any]] = []
+            logger.warning("OpenRouter credentials unavailable")
+        else:
+            initial_messages = self._build_initial_messages(prompt, context, memory)
+            async with httpx.AsyncClient(timeout=60.0) as client:
                 try:
                     outcome = await self._run_candidate(
-                        client,
-                        candidate_id,
-                        initial_messages,
-                        tools,
-                        context,
-                        memory,
-                        candidate_steps,
-                        on_event=on_event,
+                        client, model, initial_messages, tools, context, memory, steps, on_event=on_event,
                     )
                 except httpx.HTTPError as exc:
-                    outcome = {"status_code": 502, "error": str(exc)[:180]}
+                    outcome = {"status_code": 502, "error": str(exc)}
 
-                if outcome.get("ok"):
-                    content = outcome["content"]
-                    memory.add_message("user", prompt)
-                    memory.add_message("assistant", content)
-                    is_fallback = candidate_id != requested_model
-                    self.model_name = candidate_id
-                    meta = {
-                        "runtime": "openrouter",
-                        "requested_model": requested_model,
-                        "used_model": candidate_id,
-                        "fallback": is_fallback,
-                        "attempts": attempts,
-                    }
-                    self.last_run_metadata = meta
-                    return {
-                        "summary": content,
-                        "steps": candidate_steps,
-                        "qgis_scripts": [],
-                        "status": "success",
-                        "metadata": meta,
-                    }
+            if outcome.get("ok"):
+                content = outcome["content"]
+                memory.add_message("user", prompt)
+                memory.add_message("assistant", content)
+                return {"summary": content, "steps": steps, "qgis_scripts": [],
+                        "status": "success", "metadata": metadata}
+            logger.warning("OpenRouter model %s failed (%s): %s",
+                           model, outcome.get("status_code"), outcome.get("error"))
 
-                attempts.append({
-                    "model": candidate_id,
-                    "status": outcome.get("status_code", 502),
-                    "error": outcome.get("error", "Erreur inconnue"),
-                })
-
-                if candidate_id == requested_model:
-                    if on_event:
-                        on_event(GeoTraceEvent.status("OpenRouter · recherche d’un modèle de secours…"))
-                    candidate_ids.extend(await asyncio.to_thread(
-                        get_fallback_model_ids, requested_model, api_key=self.api_key, limit=5
-                    ))
-
-        # Repli ultime vers NativeRuntime si tous les modèles OpenRouter ont échoué
-        res = await asyncio.to_thread(self._fallback_runtime.run, prompt, tools, context, memory)
-        last_err = attempts[-1]["error"] if attempts else "OpenRouter indisponible"
-        res["summary"] = f"[Fallback NativeRuntime: {last_err}] {res['summary']}"
-        meta = {
-            "runtime": "native-fallback",
-            "requested_model": requested_model,
-            "used_model": "native",
-            "fallback": True,
-            "attempts": attempts,
-        }
-        res["metadata"] = meta
-        self.last_run_metadata = meta
-        return res
+        return {"summary": MODEL_UNAVAILABLE_MESSAGE, "steps": steps, "qgis_scripts": [],
+                "status": "failed", "metadata": metadata}
 
     def run(
         self,
@@ -561,7 +509,7 @@ class OpenRouterRuntime(BaseRuntime):
 
             def _runner() -> None:
                 try:
-                    outcome["value"] = asyncio.run(self._execute_with_fallback(prompt, tools, context, memory))
+                    outcome["value"] = asyncio.run(self._execute(prompt, tools, context, memory))
                 except BaseException as exc:
                     err.append(exc)
 
@@ -572,7 +520,7 @@ class OpenRouterRuntime(BaseRuntime):
                 raise err[0]
             return outcome["value"]
         except RuntimeError:
-            return asyncio.run(self._execute_with_fallback(prompt, tools, context, memory))
+            return asyncio.run(self._execute(prompt, tools, context, memory))
 
     async def run_async(
         self,
@@ -581,7 +529,7 @@ class OpenRouterRuntime(BaseRuntime):
         context: GeoSpatialContext,
         memory: MtumishiMemory,
     ) -> Dict[str, Any]:
-        return await self._execute_with_fallback(prompt, tools, context, memory)
+        return await self._execute(prompt, tools, context, memory)
 
     async def stream(
         self,
@@ -590,16 +538,6 @@ class OpenRouterRuntime(BaseRuntime):
         context: GeoSpatialContext,
         memory: MtumishiMemory,
     ) -> AsyncIterator[GeoTraceEvent]:
-        if not self.has_model_credentials():
-            yield GeoTraceEvent.status(
-                "[Mtumishi] OPENROUTER_API_KEY manquante. Bascule vers le runtime natif.",
-                fallback=True,
-                used_model="native",
-            )
-            async for ev in self._fallback_runtime.stream(prompt, tools, context, memory):
-                yield ev
-            return
-
         requested_model = self.model_name or DEFAULT_OPENROUTER_MODEL
         yield GeoTraceEvent.status(
             f"Connexion à OpenRouter ({requested_model})...",
@@ -611,7 +549,7 @@ class OpenRouterRuntime(BaseRuntime):
 
         async def execute() -> Dict[str, Any]:
             try:
-                return await self._execute_with_fallback(prompt, tools, context, memory, events.put_nowait)
+                return await self._execute(prompt, tools, context, memory, events.put_nowait)
             finally:
                 events.put_nowait(None)
 
@@ -627,18 +565,9 @@ class OpenRouterRuntime(BaseRuntime):
 
         meta = result.get("metadata") or {}
         used_model = meta.get("used_model", requested_model)
-        is_fallback = bool(meta.get("fallback", False))
-        attempts = meta.get("attempts") or []
-
-        if is_fallback:
-            yield GeoTraceEvent.status(
-                f"Basculement automatique vers {used_model}",
-                fallback=True,
-                requested_model=requested_model,
-                used_model=used_model,
-                model=used_model,
-                attempts=attempts,
-            )
+        if result.get("status") == "failed":
+            yield GeoTraceEvent.error(MODEL_UNAVAILABLE_MESSAGE)
+            return
 
         summary = result.get("summary") or ""
         if summary:
@@ -646,7 +575,6 @@ class OpenRouterRuntime(BaseRuntime):
                 summary,
                 model=used_model,
                 used_model=used_model,
-                fallback=is_fallback,
             )
 
         yield GeoTraceEvent.status(
@@ -655,6 +583,4 @@ class OpenRouterRuntime(BaseRuntime):
             model=used_model,
             used_model=used_model,
             requested_model=requested_model,
-            fallback=is_fallback,
-            attempts=attempts,
         )
