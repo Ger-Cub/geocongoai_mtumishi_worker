@@ -9,6 +9,7 @@ import time
 import urllib.parse
 import urllib.request
 import uuid
+from collections import Counter
 from collections import OrderedDict
 from typing import Any, AsyncIterator, Dict, List, Optional
 
@@ -18,6 +19,7 @@ from pydantic import BaseModel, Field
 from supabase import create_client
 
 from geocongoai import GeoCongoClient, Mtumishi
+from geocongoai.mtumishi.events import GeoTraceEvent
 from geocongoai.mtumishi.memory import MtumishiMemory
 from geocongoai.mtumishi.tools import GeoTool
 from worker.config import load_config
@@ -58,6 +60,44 @@ class AgentStreamRequest(BaseModel):
 def _sse_event(event: str, data: Dict[str, Any]) -> str:
     """Format a single Server-Sent Event frame."""
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False, default=str)}\n\n"
+
+
+async def _stream_with_tool_results(agent, prompt, context):
+    """Recover completed Antigravity actions when provider chunks omit their result."""
+    cursor = len(agent.memory.steps)
+    recovered = Counter()
+    reported = Counter()
+
+    def completed_steps():
+        nonlocal cursor
+        steps = agent.memory.steps
+        for step in steps[cursor:]:
+            name = step.tool_name
+            if reported[name]:
+                reported[name] -= 1
+                continue
+            recovered[name] += 1
+            yield GeoTraceEvent.tool_result(name, step.result, status=step.status)
+        cursor = len(steps)
+
+    async for event in agent.stream(prompt, context_override=context):
+        if agent.runtime_type == "antigravity":
+            if event.type.value == "tool_call":
+                yield event
+                continue
+            for result in completed_steps():
+                yield result
+            if event.type.value == "tool_result":
+                name = (event.metadata or {}).get("tool")
+                if recovered[name]:
+                    recovered[name] -= 1
+                    continue
+                reported[name] += 1
+        yield event
+
+    if agent.runtime_type == "antigravity":
+        for result in completed_steps():
+            yield result
 
 
 def _get_or_create_session(
@@ -451,9 +491,14 @@ async def stream_agent(
         pending_deliverables: List[Dict[str, Any]] = []
 
         execution_prompt = (
-            "[Contexte d'exécution : Application Web GeoCongo AI. Tu es exécuté sur la carte interactive Web. "
-            "Tu peux utiliser les outils disponibles (Pekua, Gundua, STAC, qgis_headless_measure_area, sentinel2_forest_change, ask_user_confirmation). "
-            "Pour recentrer la carte sur un lieu à la demande de l’utilisateur, utilise zoom_to_place. "
+            "[Contexte d'exécution : Application Web GeoCongo AI. "
+            "Choisis le plus petit ensemble d’outils nécessaire. Une demande simple n’exige aucun outil. "
+            "Pour une analyse géographique, localise la zone seulement si l’emprise manque, puis appelle l’analyse adaptée. "
+            "Pour de nouveaux glissements, utilise l’analyse Gundua de glissements. "
+            "Une recherche de scènes, des indices génériques ou une prédiction lithologique ne prouvent pas un glissement. "
+            "Ne répète pas un appel identique qui a échoué. En cas d’échec, indique l’étape bloquée et ce qui manque. "
+            "Ne présente jamais une analyse, une carte ou une détection comme réalisée sans résultat d’outil qui la confirme. "
+            "Utilise zoom_to_place uniquement si une carte interactive est ouverte et que l’utilisateur demande un recentrage. "
             "Si une emprise est ambiguë ou une opération est coûteuse, pose une question via ask_user_confirmation.]\n\n"
             + prompt
         )
@@ -475,12 +520,14 @@ async def stream_agent(
                 tool_client=tool_client,
             )
             _register_web_tools(mtumishi, geometry, pending_questions, pending_deliverables)
+            if context_dict.get("source") == "chat":
+                mtumishi.registry._tools.pop("zoom_to_place", None)
             ctx = build_context(context_dict)
             runtime_used = mtumishi.runtime_type
             first_new_step = len(mtumishi.memory.steps)
             zoom_result_sent = False
             streamed_deliverables: List[Dict[str, Any]] = []
-            async for ev in mtumishi.stream(execution_prompt, context_override=ctx):
+            async for ev in _stream_with_tool_results(mtumishi, execution_prompt, ctx):
                 ev_type = ev.type.value if hasattr(ev.type, "value") else str(ev.type)
                 meta = ev.metadata or {}
                 if meta.get("used_model"):
@@ -501,7 +548,7 @@ async def stream_agent(
                     if tool_name.startswith("dev_"):
                         continue
                     res = meta.get("result")
-                    err = tool_failure(res)
+                    err = tool_failure(res) or (str(res)[:500] if meta.get("status") in ("error", "failed") and isinstance(res, str) else None)
                     status = "error" if err else (meta.get("status") or "success")
                     yield _sse_event("tool_result", {"tool": tool_name, "status": status, "result": res, "error": err})
                     if tool_name == "zoom_to_place" and status == "success":
