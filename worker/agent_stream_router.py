@@ -11,6 +11,7 @@ import urllib.request
 import uuid
 from collections import Counter
 from collections import OrderedDict
+from contextlib import aclosing
 from typing import Any, AsyncIterator, Dict, List, Optional
 
 from fastapi import APIRouter, Header, HTTPException
@@ -80,20 +81,21 @@ async def _stream_with_tool_results(agent, prompt, context):
             yield GeoTraceEvent.tool_result(name, step.result, status=step.status)
         cursor = len(steps)
 
-    async for event in agent.stream(prompt, context_override=context):
-        if agent.runtime_type == "antigravity":
-            if event.type.value == "tool_call":
-                yield event
-                continue
-            for result in completed_steps():
-                yield result
-            if event.type.value == "tool_result":
-                name = (event.metadata or {}).get("tool")
-                if recovered[name]:
-                    recovered[name] -= 1
+    async with aclosing(agent.stream(prompt, context_override=context)) as events:
+        async for event in events:
+            if agent.runtime_type == "antigravity":
+                if event.type.value == "tool_call":
+                    yield event
                     continue
-                reported[name] += 1
-        yield event
+                for result in completed_steps():
+                    yield result
+                if event.type.value == "tool_result":
+                    name = (event.metadata or {}).get("tool")
+                    if recovered[name]:
+                        recovered[name] -= 1
+                        continue
+                    reported[name] += 1
+            yield event
 
     if agent.runtime_type == "antigravity":
         for result in completed_steps():
@@ -199,21 +201,21 @@ def _register_web_tools(
         )
 
     def _ask_user_confirmation(question: str, options: Optional[List[str]] = None) -> Dict[str, Any]:
-        payload = {"question": question, "options": options or ["Oui, continuer", "Non, annuler"]}
+        payload = {"question": question, "options": options or []}
         pending_questions.append(payload)
         return {"status": "awaiting_user_response", "question": question, "options": payload["options"]}
 
     mtumishi.register_tool(
         GeoTool(
             name="ask_user_confirmation",
-            description="Pose une question de clarification ou demande confirmation à l'utilisateur avant d'exécuter une analyse lourde.",
+            description="Pose une question de clarification ou demande confirmation avant une analyse lourde. Place chaque choix proposé dans options et garde question pour le contexte et la demande.",
             parameters={
                 "type": "object",
                 "properties": {
                     "question": {"type": "string", "description": "Question claire à poser à l'utilisateur"},
-                    "options": {"type": "array", "items": {"type": "string"}, "description": "Choix rapides proposés"},
+                    "options": {"type": "array", "items": {"type": "string"}, "description": "Un libellé complet par choix proposé. Utilise un tableau vide pour une question ouverte."},
                 },
-                "required": ["question"],
+                "required": ["question", "options"],
             },
             handler=_ask_user_confirmation,
         )
@@ -503,6 +505,17 @@ async def stream_agent(
             + prompt
         )
 
+        user_question = context_dict.get("user_question")
+        if isinstance(user_question, str) and user_question.strip():
+            execution_prompt += (
+                "\n\n[Reprise de l’analyse en attente. "
+                "Le message ci-dessus est la réponse de l’utilisateur à la question suivante.]\n"
+                + user_question
+            )
+            original_prompt = context_dict.get("original_prompt")
+            if isinstance(original_prompt, str) and original_prompt.strip():
+                execution_prompt += "\n\nDemande initiale de l’utilisateur :\n" + original_prompt
+
         emitted_text = False
         used_model = model_name
         fallback_used = False
@@ -527,7 +540,8 @@ async def stream_agent(
             first_new_step = len(mtumishi.memory.steps)
             zoom_result_sent = False
             streamed_deliverables: List[Dict[str, Any]] = []
-            async for ev in _stream_with_tool_results(mtumishi, execution_prompt, ctx):
+            events = _stream_with_tool_results(mtumishi, execution_prompt, ctx)
+            async for ev in events:
                 ev_type = ev.type.value if hasattr(ev.type, "value") else str(ev.type)
                 meta = ev.metadata or {}
                 if meta.get("used_model"):
@@ -554,10 +568,6 @@ async def stream_agent(
                     if tool_name == "zoom_to_place" and status == "success":
                         zoom_result_sent = True
 
-                    if pending_questions:
-                        q_payload = pending_questions.pop(0)
-                        yield _sse_event("question", q_payload)
-
                     deliverables = _extract_deliverables(res, pending_deliverables)
                     pending_deliverables.clear()
                     if deliverables:
@@ -567,7 +577,7 @@ async def stream_agent(
                             yield _sse_event("layer", layer)
                         for artifact in artifacts:
                             yield _sse_event("artifact", artifact)
-                elif ev_type == "text" and ev.content:
+                elif ev_type == "text" and ev.content and not pending_questions:
                     emitted_text = True
                     yield _sse_event("text", {"content": ev.content})
                 elif ev_type == "status" and ev.content:
@@ -578,6 +588,13 @@ async def stream_agent(
                     yield _sse_event("status", status_payload)
                 elif ev_type == "error" and ev.content:
                     yield _sse_event("error", {"message": ev.content})
+
+                if pending_questions:
+                    await events.aclose()
+                    break
+
+            if pending_questions:
+                yield _sse_event("question", pending_questions[0])
 
             # Recover outputs from this request if the SDK omitted tool result events.
             recovered_deliverables = list(pending_deliverables)
