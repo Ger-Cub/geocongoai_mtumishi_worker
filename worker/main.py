@@ -14,6 +14,9 @@ from worker.realtime import MtumishiRealtimePublisher
 
 
 def configure_logging() -> None:
+    # Successful requests to R2 contain temporary signatures in their query strings.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
     """Configure process-wide logging."""
     logging.basicConfig(
         level=logging.INFO,

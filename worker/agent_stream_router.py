@@ -197,12 +197,22 @@ def _get_or_create_session(
             if not name.startswith(("qgis_", "dev_"))
         }
 
-    if user_id:
-        _SESSIONS[session_key] = inst.memory
-        _SESSIONS.move_to_end(session_key)
+    return inst
+
+
+def _remember(user_id, session_id, messages):
+    """Persist bounded conversational turns only, never tool results or request credentials."""
+    if not user_id:
+        return
+    from geocongoai.mtumishi.policy import history
+    snapshot = MtumishiMemory()
+    for msg in history(messages):
+        snapshot.add_message(msg["role"], msg["content"])
+    key = (user_id, session_id)
+    _SESSIONS[key] = snapshot
+    _SESSIONS.move_to_end(key)
     while len(_SESSIONS) > _MAX_SESSIONS:
         _SESSIONS.popitem(last=False)
-    return inst
 
 
 def _register_web_tools(
@@ -558,6 +568,7 @@ async def stream_agent(
             mtumishi = create_agent(model_name)
             ctx = build_context(context_dict)
             runtime_used = mtumishi.runtime_type
+            original_messages = getattr(mtumishi.memory, "messages", [])
             first_new_step = len(mtumishi.memory.steps)
             zoom_result_sent = False
             streamed_deliverables: List[Dict[str, Any]] = []
@@ -636,12 +647,15 @@ async def stream_agent(
                 elif ev_type == "error" and ev.content:
                     yield _sse_event("error", {"message": ev.content})
 
+            interrupted = False
             try:
                 async with aclosing(_with_heartbeats(run_models())) as events:
                     async for ev in events:
                         if ev is None:
                             yield _sse_event("heartbeat", {})
                             continue
+                        if ev.type.value == "error":
+                            interrupted = True
                         async for frame in relay_event(ev):
                             yield frame
                         if pending_questions:
@@ -653,6 +667,10 @@ async def stream_agent(
                 logger.exception("Error during Mtumishi execution session=%s", session_id)
                 yield _sse_event("error", {"message": "L’exécution de Mtumishi a été interrompue."})
 
+            else:
+                if answer and not pending_questions and not interrupted:
+                    _remember(user_id, session_id, [*original_messages, {"role": "user", "content": prompt},
+                                                   {"role": "assistant", "content": "".join(answer)}])
             references = getattr(mtumishi, "answer_references", None)
             if pending_questions:
                 yield _sse_event("question", pending_questions[0])
@@ -683,7 +701,7 @@ async def stream_agent(
         except Exception as exc:
             logger.exception("Error during Mtumishi SSE stream session=%s", session_id)
             if not emitted_text:
-                yield _sse_event("error", {"message": f"Erreur lors du streaming Mtumishi : {exc}"})
+                yield _sse_event("error", {"message": "Interruption de la réponse de Mtumishi."})
 
         yield _sse_event("done", {
             "session_id": session_id,

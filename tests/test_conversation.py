@@ -30,6 +30,10 @@ class Conversation(unittest.IsolatedAsyncioTestCase):
             first = agent(owner)
             first.memory.add_message("user", "private")
             first.memory.add_message("assistant", "ok")
+            first.memory.record_step("example", {}, {"private": True}, "success")
+            router._remember(owner, "same", first.memory.messages)
+            first.memory.clear()
+        self.assertFalse(router._SESSIONS[("alice", "same")].steps)
         self.assertFalse(agent(None).memory.messages)
         self.assertFalse(agent("bob").memory.messages)
         messages = agent("alice").memory.messages

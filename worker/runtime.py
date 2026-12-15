@@ -192,9 +192,8 @@ def execute_run(
         register_pekua_tools(mtumishi)
         register_gundua(mtumishi, generated_deliverables, archiver(config, run.user_id, run.id))
 
-    # When running on the Web: remove all desktop QGIS and file-dev tools
-    # so the agent never attempts QGIS actions or dev tools
-    if is_web and hasattr(mtumishi, "registry") and hasattr(mtumishi.registry, "_tools"):
+    # The hosted worker has no access to a desktop project, regardless of client metadata.
+    if hasattr(mtumishi, "registry") and hasattr(mtumishi.registry, "_tools"):
         web_forbidden_prefixes = ("qgis_", "dev_")
         mtumishi.registry._tools = {
             name: tool for name, tool in mtumishi.registry._tools.items()
@@ -325,7 +324,7 @@ def execute_run(
         "deliverables": deliverables,
         "summary": summary,
         "steps": cleaned_steps,
-        "qgis_scripts": [] if is_web else result.qgis_scripts,
+        "qgis_scripts": [],
         "geojson": geojson_payload,
         "raster_overlay": raster_overlay_payload,
         "context": result.context.to_dict() if result.context else None,
