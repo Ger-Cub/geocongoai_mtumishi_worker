@@ -59,7 +59,19 @@ class GunduaDelivery(TestCase):
                 with self.subTest(kind=kind):
                     self.files.clear()
                     report = self.tool.execute(analysis_type=kind, bbox=bukavu.BBOX, datetime=bukavu.DATE)
-                    files = {a["fileName"]: b64decode(a["contentBase64"]) for a in self.files}
+                    files = {a["fileName"]: (a["geojson"] if a["kind"] == "vector_geojson"
+                                             else b64decode(a["contentBase64"])) for a in self.files}
+                    vector = files[kind + ".geojson"]
+                    self.assertEqual(vector["type"], "FeatureCollection")
+                    self.assertEqual(len(vector["features"]), report["vector"]["count"])
+                    print("vecteurs", kind, len(vector["features"]), flush=True)
+                    for feature in vector["features"]:
+                        from shapely.geometry import shape
+                        geom = shape(feature["geometry"])
+                        self.assertTrue(geom.is_valid and not geom.is_empty)
+                        self.assertIn(geom.geom_type, ["LineString"] if kind == "lineaments" else ["Polygon", "MultiPolygon"])
+                    if kind != "lineaments":
+                        self.assertIn("sentinel-rgb.png", files)
                     self.assertEqual(set(files), set(report["files"]))
                     self.assertEqual(json.loads(files["manifest.json"])["valid"], report["valid"])
                     self.assertNotIn("directory", report)

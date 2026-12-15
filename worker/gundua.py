@@ -1,4 +1,5 @@
 """Attach local SDK artifacts to a single worker invocation, outside model context."""
+import json
 from base64 import b64encode
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -39,7 +40,13 @@ def register_gundua(agent, deliverables):
                 artifact = dict(kind="file", fileName=filename, name=filename,
                                 analysisType=result["study"], sizeBytes=len(content),
                                 contentBase64=b64encode(content).decode("ascii"))
-                if filename == "preview.png":
+                if filename.endswith(".geojson"):
+                    collection = json.loads(content)
+                    if collection["type"] != "FeatureCollection" or len(collection["features"]) != result["vector"]["count"]:
+                        raise ValueError("Couche vectorielle Gundua incohérente")
+                    artifact.pop("contentBase64")
+                    artifact.update(kind="vector_geojson", geojson=collection, crs="EPSG:4326")
+                elif filename == "preview.png":
                     artifact.update(kind="raster_image", name=result["title"], bbox=result["bbox"],
                                     legend=result["legend"])
                 elif filename.endswith(".tif"):
