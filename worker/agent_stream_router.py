@@ -29,6 +29,7 @@ from worker.config import load_config
 from worker.forest_change import analyze_forest_change
 from worker.openrouter_client import OpenRouterRuntime, is_openrouter_model
 from worker.pekua import register_pekua_tools
+from worker.qgis_engine import register_qgis_engine_tools
 from worker.runtime import (
     QGIS_AREA_TOOL,
     build_context,
@@ -225,6 +226,11 @@ def _register_web_tools(
     """Register web-compatible GeoTools (area, Sentinel-2, human-in-the-loop) on the agent."""
     register_gundua(mtumishi, pending_deliverables, archive)
     register_pekua_tools(mtumishi, allow_formation=bool(mtumishi.client and mtumishi.client.access_token))
+    register_qgis_engine_tools(
+        mtumishi,
+        pending_deliverables,
+        default_geometry=geometry if isinstance(geometry, dict) else None,
+    )
     if isinstance(geometry, dict):
         mtumishi.register_tool(
             GeoTool(

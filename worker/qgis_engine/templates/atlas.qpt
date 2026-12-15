@@ -1,0 +1,6 @@
+<Layout name="atlas" worldFileMap="{map}" units="mm" printResolution="150">
+  <PageCollection>
+    <LayoutItem type="65638" position="0,0,mm" size="297,210,mm" id="page"/>
+  </PageCollection>
+  <Atlas enabled="1" hideCoverage="0"/>
+</Layout>

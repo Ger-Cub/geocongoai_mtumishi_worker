@@ -27,6 +27,7 @@ from worker.forest_change import analyze_forest_change
 from worker.study_report import build_study_report
 from worker.models import LeasedRun, WorkerConfig
 from worker.pekua import register_pekua_tools
+from worker.qgis_engine import register_qgis_engine_tools
 
 
 QGIS_AREA_TOOL = "qgis_headless_measure_area"
@@ -201,6 +202,12 @@ def execute_run(
         }
 
     context_override = build_context(run.context_json)
+    if mtumishi is not None and is_web and not is_conversational:
+        register_qgis_engine_tools(
+            mtumishi,
+            generated_deliverables,
+            default_geometry=geometry if isinstance(geometry, dict) else None,
+        )
     if mtumishi is not None and is_web and not is_conversational and geometry:
 
         def measure_selected_area() -> Dict[str, Any]:

@@ -1,0 +1,5 @@
+<Layout name="scientific_a3" worldFileMap="{map}" units="mm" printResolution="150">
+  <PageCollection>
+    <LayoutItem type="65638" position="0,0,mm" size="420,297,mm" id="page"/>
+  </PageCollection>
+</Layout>
