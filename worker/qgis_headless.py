@@ -4,7 +4,7 @@ import math
 import sys
 
 
-def measure_area(geometry):
+def polygon_rings(geometry):
     if not isinstance(geometry, dict) or geometry.get("type") != "Polygon":
         raise ValueError("Dessinez un polygone sur la carte avant de mesurer sa superficie.")
     rings = geometry.get("coordinates")
@@ -24,6 +24,11 @@ def measure_area(geometry):
                 if type(coordinate) not in (int, float) or not -limit <= coordinate <= limit:
                     raise ValueError("Coordonnée hors des limites EPSG:4326.")
 
+    return rings
+
+
+def measure_area(geometry):
+    rings = polygon_rings(geometry)
     from qgis.core import (
         QgsApplication,
         QgsCoordinateReferenceSystem,
