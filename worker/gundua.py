@@ -32,6 +32,11 @@ def register_gundua(agent, deliverables):
             required = gundua_engine.study_catalog()[result["study"]]["required_files"]
             if not set(required) <= set(files):
                 raise ValueError("Livrables Gundua incomplets")
+            from geocongoai.gundua_engine.manifest import validate
+            manifest = json.loads((folder / "manifest.json").read_text(encoding="utf8"))
+            if manifest != json.loads(json.dumps({k: v for k, v in result.items() if k != "status"})):
+                raise ValueError("Manifeste différent du résultat")
+            validate(folder, manifest)
             artifacts = []
             for filename in files:
                 content = (folder / filename).read_bytes()
