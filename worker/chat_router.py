@@ -4,9 +4,9 @@ from __future__ import annotations
 import logging
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Annotated, Any, Dict, List, Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from worker.config import load_config
@@ -52,8 +52,14 @@ def chat_health() -> Dict[str, Any]:
 
 
 @router.post("", response_model=ChatMessageResponse)
-def fast_chat(req: ChatMessageRequest) -> ChatMessageResponse:
+def fast_chat(req: ChatMessageRequest, authorization: Annotated[Optional[str], Header()] = None,
+              x_geocongo_api_key: Annotated[Optional[str], Header()] = None) -> ChatMessageResponse:
     """Execute a synchronous conversational or analytical query without blocking on the DB queue."""
+    from worker.agent_stream_router import _verify_supabase_jwt, _get_or_create_session
+    if x_geocongo_api_key is not None or (req.context or {}).get("source") == "qgis":
+        raise HTTPException(401, detail="Utilisez la route QGIS dédiée")
+    config = load_config()
+    _verify_supabase_jwt(authorization, config.supabase_url, config.supabase_service_role_key)
     t0 = time.time()
     prompt = req.prompt
     if not prompt.strip():
@@ -63,37 +69,19 @@ def fast_chat(req: ChatMessageRequest) -> ChatMessageResponse:
     is_conversational = False
     try:
         from geocongoai.mtumishi.runtimes.native import _detect_conversational_intent
-        is_conversational = bool(_detect_conversational_intent(prompt))
+        is_conversational = bool(_detect_conversational_intent(prompt)) and not any(
+            (req.context or {}).get(k) for k in ("attachment", "user_question", "gundua_study"))
     except Exception:
         pass
 
-    from worker.openrouter_client import MODEL_UNAVAILABLE_MESSAGE, OpenRouterRuntime, is_openrouter_model
+    from worker.openrouter_client import MODEL_UNAVAILABLE_MESSAGE
 
     try:
-        from geocongoai import Mtumishi
-
-        config = load_config()
         model = req.model_name or config.default_model_name
-        use_openrouter = not is_conversational and is_openrouter_model(model)
-        runtime_kwargs = {
-            "model_name": model,
-            "api_key": config.gemini_api_key,
-            "openrouter_api_key": config.openrouter_api_key,
-            "workspaces": [],
-        }
-        mtumishi = Mtumishi(
-            runtime_type="native" if is_conversational or use_openrouter else "antigravity",
-            qgis_rpc_port=config.qgis_rpc_port,
-            runtime_kwargs=runtime_kwargs,
+        mtumishi = _get_or_create_session(
+            "", "native" if is_conversational else "antigravity", model,
+            config.gemini_api_key, config.qgis_rpc_port, config.openrouter_api_key,
         )
-        if use_openrouter:
-            mtumishi.runtime = OpenRouterRuntime(
-                model_name=model,
-                api_key=config.openrouter_api_key,
-                workspaces=[],
-            )
-            mtumishi.runtime_type = "openrouter"
-            mtumishi.planner.runtime = mtumishi.runtime
         from worker.runtime import build_context, restore_history
         from worker.pekua import register_pekua_tools
         register_pekua_tools(mtumishi)
@@ -112,9 +100,9 @@ def fast_chat(req: ChatMessageRequest) -> ChatMessageResponse:
             runtime_used=meta.get("runtime") or mtumishi.runtime_type,
             steps=getattr(result, "steps", []) or [],
             **mtumishi.answer_references.finish(reply),
-            qgis_scripts=getattr(result, "qgis_scripts", []) or [],
+            qgis_scripts=[],
             execution_ms=exec_ms,
-            used_model=meta.get("used_model") or getattr(mtumishi.runtime, "model_name", model),
+            used_model="native" if is_conversational else meta.get("used_model") or getattr(mtumishi.runtime, "model_name", model),
             requested_model=meta.get("requested_model") or model,
             fallback=bool(meta.get("fallback", False)),
             attempts=meta.get("attempts") or [],

@@ -12,7 +12,7 @@ import uuid
 from collections import Counter
 from collections import OrderedDict
 from contextlib import aclosing
-from typing import Any, AsyncIterator, Dict, List, Optional
+from typing import Annotated, Any, AsyncIterator, Dict, List, Optional
 
 from fastapi import APIRouter, Header, HTTPException
 from fastapi.responses import StreamingResponse
@@ -491,8 +491,11 @@ def agent_health() -> Dict[str, Any]:
 async def stream_agent(
     req: AgentStreamRequest,
     authorization: Optional[str] = Header(default=None),
+    x_geocongo_api_key: Annotated[Optional[str], Header()] = None,
 ) -> StreamingResponse:
     """Stream Mtumishi thoughts, tool calls, map layers, artifacts, questions, and text via SSE."""
+    if x_geocongo_api_key is not None or (req.context or {}).get("source") == "qgis":
+        raise HTTPException(401, detail="Utilisez la route QGIS dédiée")
     prompt = req.prompt
     if not prompt.strip():
         raise HTTPException(status_code=400, detail="Prompt vide")

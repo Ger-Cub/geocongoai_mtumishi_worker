@@ -9,6 +9,7 @@ from worker.geospatial_rag.router import router as geospatial_router
 from worker.chat_router import router as chat_router
 from worker.agent_stream_router import router as agent_stream_router
 from worker.models_router import router as models_router
+from worker.qgis_router import router as qgis_router
 
 logger = logging.getLogger("geocongoai.worker.app")
 
@@ -31,6 +32,7 @@ app.add_middleware(
 app.include_router(agent_stream_router)
 app.include_router(chat_router)
 app.include_router(models_router)
+app.include_router(qgis_router)
 app.include_router(geospatial_router)
 
 
