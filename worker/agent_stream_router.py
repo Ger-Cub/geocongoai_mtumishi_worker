@@ -23,7 +23,7 @@ from geocongoai import GeoCongoClient, Mtumishi
 from geocongoai.mtumishi.events import GeoTraceEvent
 from geocongoai.mtumishi.memory import MtumishiMemory
 from geocongoai.mtumishi.tools import GeoTool
-from worker.gundua import register_gundua
+from worker.gundua import SUMMARY_ONLY, register_gundua
 from worker.laboratory import archiver
 from worker.config import load_config
 from worker.forest_change import analyze_forest_change
@@ -110,6 +110,40 @@ async def _with_heartbeats(events):
     finally:
         producer.cancel()
         await asyncio.gather(producer, return_exceptions=True)
+
+
+def _recovery_question(tool: str, error: str) -> Dict[str, Any]:
+    """Expose only known causes, never raw provider errors or credentials."""
+    if tool == "gundua_analyse_deterministe" and "emprise incompatible" in error.casefold():
+        return {
+            "question": (
+                "Gundua n’a pas pu analyser toute la zone. La grille doit contenir de 2 à 4 096 "
+                "cellules par axe et au maximum 2 millions de cellules au total. "
+                "Une localisation de ville ne délimite pas une concession. "
+                "Les cibles de cette étape ne sont donc pas confirmées. Comment souhaitez-vous poursuivre ?"
+            ),
+            "options": [
+                "Je vais préciser les limites de la zone à analyser.",
+                "Proposez-moi une zone réduite à valider avant de relancer le calcul.",
+                SUMMARY_ONLY,
+            ],
+        }
+    if tool in {"geocode_place", "zoom_to_place", "geocode_area"}:
+        reason = "Je n’ai pas pu confirmer la localisation."
+    elif tool.startswith(("stac_", "sentinel2_")):
+        reason = "Le traitement satellitaire n’a pas abouti."
+    elif tool.startswith("pekua_"):
+        reason = "La recherche documentaire n’a pas abouti."
+    else:
+        reason = "Un outil a échoué et je ne peux pas confirmer le résultat de cette étape."
+    return {
+        "question": f"{reason} Comment souhaitez-vous poursuivre ?",
+        "options": [
+            "Proposez une autre méthode et attendez mon accord.",
+            "Indiquez les paramètres à préciser pour reprendre cette étape.",
+            SUMMARY_ONLY,
+        ],
+    }
 
 
 async def _stream_with_tool_results(agent, prompt, context):
@@ -224,7 +258,7 @@ def _register_web_tools(
     archive=None,
 ) -> None:
     """Register web-compatible GeoTools (area, Sentinel-2, human-in-the-loop) on the agent."""
-    register_gundua(mtumishi, pending_deliverables, archive)
+    register_gundua(mtumishi, pending_deliverables, archive, pending_questions)
     register_pekua_tools(mtumishi, allow_formation=bool(mtumishi.client and mtumishi.client.access_token))
     register_qgis_engine_tools(
         mtumishi,
@@ -544,6 +578,7 @@ async def stream_agent(
         pending_deliverables: List[Dict[str, Any]] = []
 
         execution_prompt = prompt
+        completed_tools = set()
         answer = []
         references = None
         emitted_text = False
@@ -569,6 +604,8 @@ async def stream_agent(
                 _register_web_tools(agent, geometry, pending_questions, pending_deliverables, archive)
                 if context_dict.get("source") == "chat":
                     agent.registry._tools.pop("zoom_to_place", None)
+                if context_dict.get("user_question") and prompt == SUMMARY_ONLY:
+                    agent.registry._tools.clear()
                 return agent
 
             mtumishi = create_agent(model_name)
@@ -627,7 +664,19 @@ async def stream_agent(
                     res = meta.get("result")
                     err = tool_failure(res) or (str(res)[:500] if meta.get("status") in ("error", "failed") and isinstance(res, str) else None)
                     status = "error" if err else (meta.get("status") or "success")
+                    if isinstance(res, dict) and res.get("status") == "awaiting_user_response":
+                        status = "awaiting_user_response"
                     yield _sse_event("tool_result", {"tool": tool_name, "status": status, "result": res, "error": err})
+                    if status in ("error", "failed") and not pending_questions:
+                        recovery = _recovery_question(tool_name, err or "")
+                        if tool_name == "gundua_analyse_deterministe" and "stac_calc_indices" in completed_tools:
+                            recovery["question"] = (
+                                "Le calcul des indices spectraux a abouti. " + recovery["question"]
+                            )
+                        pending_questions.append(recovery)
+                        return
+                    if status == "success":
+                        completed_tools.add(tool_name)
                     if tool_name == "zoom_to_place" and status == "success":
                         zoom_result_sent = True
 

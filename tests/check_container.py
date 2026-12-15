@@ -8,7 +8,7 @@ from geocongoai.mtumishi.runtimes.antigravity import Agent
 from worker.app import app
 from worker.runtime import measure_web_area
 
-assert geocongoai.__version__ == version("geocongoai") == "0.5.0rc1"
+assert geocongoai.__version__ == version("geocongoai") == "0.5.0rc2"
 assert "site-packages" in Path(geocongoai.__file__).parts
 assert not Path("/app/.env").exists()
 assert not Path("/app/SDK_Python_GeoCongoAI").exists()

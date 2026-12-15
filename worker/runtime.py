@@ -65,7 +65,7 @@ def build_context(raw_context: Dict[str, Any]) -> GeoSpatialContext:
     """Build a `GeoSpatialContext` from the job payload."""
     payload = dict(raw_context or {})
     metadata = dict(payload.get("metadata") or {})
-    for key in ("environment", "client", "geometry", "area_km2", "points_count", "attachment", "user_question", "original_prompt", "gundua_study"):
+    for key in ("environment", "client", "geometry", "area_km2", "points_count", "attachment", "user_question", "original_prompt", "previous_steps", "gundua_study"):
         if key in payload:
             metadata[key] = payload[key]
     payload["metadata"] = metadata

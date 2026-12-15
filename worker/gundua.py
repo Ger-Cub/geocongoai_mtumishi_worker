@@ -8,7 +8,31 @@ from geocongoai import gundua_engine
 from geocongoai.mtumishi.tools import GeoTool
 
 
-def register_gundua(agent, deliverables, archive=None):
+SUMMARY_ONLY = "Résumez les résultats disponibles sans relancer le traitement."
+
+
+def _grid_question(plan):
+    width, height = plan["width"], plan["height"]
+    cells = f"{plan['cells']:,}".replace(",", " ")
+    question = (
+        f"À {plan['resolution_m']} m, la grille mesure {width} × {height} cellules "
+        f"({cells} au total). "
+        "Gundua accepte 2 à 4 096 cellules par axe et 2 millions de cellules au maximum. "
+        "Aucun calcul satellite n’a été lancé pour cette étape. "
+    )
+    options = []
+    tiles = plan["tiles"]
+    if tiles:
+        question += (f"Je propose {len(tiles)} secteurs. Les statistiques seront propres à chaque secteur. "
+                     "Une ville ne délimite pas une concession. ")
+        for index, tile in enumerate(tiles, 1):
+            options.append(f"Analyser uniquement le secteur {index} en EPSG:4326 {tile}.")
+
+    options.extend(["Je vais préciser les limites de la zone.", SUMMARY_ONLY])
+    return {"question": question + "Comment souhaitez-vous poursuivre ?", "options": options}
+
+
+def register_gundua(agent, deliverables, archive=None, pending_questions=None):
     registry = getattr(agent, "registry", None)
     if registry is None:
         return
@@ -17,12 +41,37 @@ def register_gundua(agent, deliverables, archive=None):
     tool = registry._tools.get(name)
     if not tool:
         return
-    if not hasattr(gundua_engine, "analyze_local"):
+    if not all(hasattr(gundua_engine, op) for op in ("analyze_local", "plan_study")):
         # A worker still pinned to the legacy wheel must not fall back to the old HTTP service.
         registry._tools.pop(name)
         return
 
+    def plan(analysis_type, bbox):
+        result = gundua_engine.plan_study(analysis_type, bbox)
+        if not result["fits"] and pending_questions is not None:
+            if not pending_questions:
+                pending_questions.append(_grid_question(result))
+            return dict(result, status="awaiting_user_response", **pending_questions[0])
+        return result
+
+    agent.register_tool(GeoTool(
+        name="gundua_planifier",
+        description="Vérifie localement la grille avant toute recherche satellite. "
+                    "Propose des secteurs sans exécuter d’étude. Attends la réponse si la zone est incompatible.",
+        parameters={"type": "object", "properties": {
+            "analysis_type": {"type": "string", "enum": sorted(gundua_engine.RULES)},
+            "bbox": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4},
+        }, "required": ["analysis_type", "bbox"]},
+        handler=plan,
+    ))
+
     def run(analysis_type, bbox, datetime=None, months=3):
+        if pending_questions:
+            return dict(status="awaiting_user_response", **pending_questions[0])
+        if pending_questions is not None:
+            check = plan(analysis_type, bbox)
+            if not check["fits"]:
+                return check
         with TemporaryDirectory(prefix="mtumishi-") as root:
             result = gundua_engine.analyze_local(analysis_type, bbox, datetime, months, output_dir=root)
             if result.get("status") != "success" or result.get("error") or not result.get("valid"):

@@ -109,10 +109,16 @@ Tu peux aussi deployer ce depot avec le build pack `Dockerfile`, mais pour un wo
 
 Le dossier est initialise comme depot Git independant pour faciliter un push vers GitHub puis un deploiement sur VPS.
 
-## Livraison du candidat 0.5.0rc1
+## Livraison du candidat 0.5.0rc2
 
-Les deux architectures installent le SDK publié geocongoai 0.5.0rc1. Le contexte Docker exclut le SDK local, les environnements et le fichier .env. Définir les secrets sur le service. Désactiver GEOSPATIAL_AUTO_INGEST_ENABLED dans les essais de démarrage. MTUMISHI_REQUIRE_AUTH=1 exige un JWT pour le chat web.
+Les deux architectures installent le SDK publié geocongoai 0.5.0rc2. Le contexte Docker exclut le SDK local, les environnements et le fichier .env. Définir les secrets sur le service. Désactiver GEOSPATIAL_AUTO_INGEST_ENABLED dans les essais de démarrage. MTUMISHI_REQUIRE_AUTH=1 exige un JWT pour le chat web.
 
 Le client QGIS utilise exclusivement les routes HTTPS /api/v1/qgis/runs avec x-geocongo-api-key. La création exige un UUID operation_id stable lors des reprises. La lecture avec GET /api/v1/qgis/runs/{run_id} ne réserve aucune unité. Le téléchargement avec GET /api/v1/qgis/runs/{run_id}/versions/{version}/files/{name} ne livre le contenu qu’après contrôle du propriétaire, de la tâche terminée, de la version et du SHA-256. La limite de 512 Mio par fichier est une limite opérationnelle de ce candidat.
 
 Laisser MTUMISHI_LAB_ENABLED désactivé avant la validation des migrations du laboratoire, de la fonction r2-storage et du caractère privé du préfixe laboratory/ sur Cloudflare R2. La fonction mtumishi_run et la migration des identifiants d’opération QGIS doivent être installées ensemble. Les tests de transport utilisent des clés fictives. Consulter les rapports de validation du dépôt web dans docs/.
+
+### Reprise collaborative du chat
+
+Avec le SDK 0.5.0rc2, gundua_planifier contrôle localement les dimensions de la grille à la résolution du traitement. Le chat vérifie également la grille si le modèle invoque directement gundua_analyse_deterministe. En cas de dépassement, le worker propose au maximum 16 secteurs dont il a vérifié la taille. Un secteur proposé ne vaut ni permis minier ni garantie de couverture satellite. Aucun mosaïquage automatique de seuils calculés séparément.
+
+Le flux SSE peut produire une question avant done. Le client conserve les livrables du tour et transmet le choix comme nouvelle demande, avec original_prompt, user_question et previous_steps dans context. Ces données sont indicatives. Le choix de bilan sans relance retire les outils de la session de réponse. Les tâches asynchrones QGIS ne disposent pas de ce dialogue SSE.

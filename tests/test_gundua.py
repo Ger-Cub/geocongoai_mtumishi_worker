@@ -89,3 +89,28 @@ class GunduaDelivery(TestCase):
                             self.assertEqual(actual.transform, expected.transform)
                             self.assertEqual(actual.crs, expected.crs)
                             np.testing.assert_allclose(actual.read(1), expected.read(1), atol=1e-6)
+
+
+class CollaborativePlanning(TestCase):
+    def test_large_request_has_options_and_no_download(self):
+        agent = Mtumishi(runtime_type="native")
+        questions = []
+        register_gundua(agent, [], pending_questions=questions)
+        args = dict(analysis_type="mineral_detection", bbox=[25.3069918, -10.8769952, 25.6269918, -10.5569952])
+        with patch.object(gundua_engine, "analyze_local") as compute:
+            result = agent.registry.get_tool("gundua_analyse_deterministe").execute(**args)
+            self.assertEqual(result["status"], "awaiting_user_response")
+            self.assertIn("3 131 040", questions[0]["question"])
+            self.assertIn(str(result["tiles"][0]), questions[0]["options"][0])
+            agent.registry.get_tool("gundua_planifier").execute(**args)
+            self.assertEqual(len(questions), 1)
+            compute.assert_not_called()
+
+    def test_accepted_tile_validates_without_network(self):
+        agent = Mtumishi(runtime_type="native")
+        questions = []
+        register_gundua(agent, [], pending_questions=questions)
+        check = agent.registry.get_tool("gundua_planifier")
+        result = check.execute(analysis_type="mineral_detection", bbox=[25.31,-10.87,25.62,-10.72])
+        self.assertTrue(result["fits"])
+        self.assertEqual(questions, [])
