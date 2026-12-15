@@ -24,6 +24,7 @@ from geocongoai.mtumishi.events import GeoTraceEvent
 from geocongoai.mtumishi.memory import MtumishiMemory
 from geocongoai.mtumishi.tools import GeoTool
 from worker.gundua import register_gundua
+from worker.laboratory import archiver
 from worker.config import load_config
 from worker.forest_change import analyze_forest_change
 from worker.openrouter_client import OpenRouterRuntime, is_openrouter_model
@@ -209,9 +210,10 @@ def _register_web_tools(
     geometry: Optional[Dict[str, Any]],
     pending_questions: List[Dict[str, Any]],
     pending_deliverables: List[Dict[str, Any]],
+    archive=None,
 ) -> None:
     """Register web-compatible GeoTools (area, Sentinel-2, human-in-the-loop) on the agent."""
-    register_gundua(mtumishi, pending_deliverables)
+    register_gundua(mtumishi, pending_deliverables, archive)
     register_pekua_tools(mtumishi, allow_formation=bool(mtumishi.client and mtumishi.client.access_token))
     if isinstance(geometry, dict):
         mtumishi.register_tool(
@@ -531,6 +533,8 @@ async def stream_agent(
         attempts: List[Dict[str, Any]] = []
         runtime_used = runtime_type
         try:
+            archive = archiver(config, user_id, str(uuid.uuid4()))
+
             def create_agent(selected_model):
                 agent = _get_or_create_session(
                     session_id,
@@ -543,7 +547,7 @@ async def stream_agent(
                     tool_client=tool_client,
                 )
                 restore_history(agent, context_dict)
-                _register_web_tools(agent, geometry, pending_questions, pending_deliverables)
+                _register_web_tools(agent, geometry, pending_questions, pending_deliverables, archive)
                 if context_dict.get("source") == "chat":
                     agent.registry._tools.pop("zoom_to_place", None)
                 return agent

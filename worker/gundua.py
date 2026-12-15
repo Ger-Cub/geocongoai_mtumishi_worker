@@ -8,7 +8,7 @@ from geocongoai import gundua_engine
 from geocongoai.mtumishi.tools import GeoTool
 
 
-def register_gundua(agent, deliverables):
+def register_gundua(agent, deliverables, archive=None):
     registry = getattr(agent, "registry", None)
     if registry is None:
         return
@@ -57,6 +57,12 @@ def register_gundua(agent, deliverables):
                 elif filename.endswith(".tif"):
                     artifact.update(kind="raster_geotiff")
                 artifacts.append(artifact)
+            if archive:
+                try:
+                    result["laboratory"] = {"state": "ready", "version": archive(folder, manifest)}
+                except Exception:
+                    # Keep the scientific result downloadable, never expose signed URLs in errors.
+                    result["laboratory"] = {"state": "unconfirmed", "warning": "Sauvegarde non confirmée. Téléchargez les fichiers."}
             deliverables.extend(artifacts)
             return result
 
