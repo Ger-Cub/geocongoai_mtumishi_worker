@@ -1,0 +1,51 @@
+"""Attach local SDK artifacts to a single worker invocation, outside model context."""
+from base64 import b64encode
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from geocongoai import gundua_engine
+from geocongoai.mtumishi.tools import GeoTool
+
+
+def register_gundua(agent, deliverables):
+    registry = getattr(agent, "registry", None)
+    if registry is None:
+        return
+    registry._tools.pop("ia_prithvi_predict", None)
+    name = "gundua_analyse_deterministe"
+    tool = registry._tools.get(name)
+    if not tool:
+        return
+    if not hasattr(gundua_engine, "analyze_local"):
+        # A worker still pinned to the legacy wheel must not fall back to the old HTTP service.
+        registry._tools.pop(name)
+        return
+
+    def run(analysis_type, bbox, datetime=None, months=3):
+        with TemporaryDirectory(prefix="mtumishi-") as root:
+            result = gundua_engine.analyze_local(analysis_type, bbox, datetime, months, output_dir=root)
+            if result.get("status") != "success" or result.get("error") or not result.get("valid"):
+                raise ValueError("Aucun résultat Gundua vérifié")
+            folder = Path(result.pop("directory"))
+            files = result["files"]
+            required = gundua_engine.study_catalog()[result["study"]]["required_files"]
+            if not set(required) <= set(files):
+                raise ValueError("Livrables Gundua incomplets")
+            artifacts = []
+            for filename in files:
+                content = (folder / filename).read_bytes()
+                if not content:
+                    raise ValueError("Fichier Gundua vide")
+                artifact = dict(kind="file", fileName=filename, name=filename,
+                                analysisType=result["study"], sizeBytes=len(content),
+                                contentBase64=b64encode(content).decode("ascii"))
+                if filename == "preview.png":
+                    artifact.update(kind="raster_image", name=result["title"], bbox=result["bbox"],
+                                    legend=result["legend"])
+                elif filename.endswith(".tif"):
+                    artifact.update(kind="raster_geotiff")
+                artifacts.append(artifact)
+            deliverables.extend(artifacts)
+            return result
+
+    agent.register_tool(GeoTool(name=name, description=tool.description, parameters=tool.parameters, handler=run))

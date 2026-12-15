@@ -13,6 +13,7 @@ from typing import Any, Callable, Dict, Optional
 
 from geocongoai import GeoSpatialContext, Mtumishi
 from geocongoai.mtumishi.tools import GeoTool
+from worker.gundua import register_gundua
 from geocongoai.mtumishi.events import GeoTraceEvent
 from geocongoai.mtumishi.planner import MtumishiResult
 try:
@@ -179,6 +180,7 @@ def execute_run(
             runtime_kwargs=runtime_kwargs,
         )
         register_pekua_tools(mtumishi)
+        register_gundua(mtumishi, generated_deliverables)
 
     # When running on the Web: remove all desktop QGIS and file-dev tools
     # so the agent never attempts QGIS actions or dev tools
