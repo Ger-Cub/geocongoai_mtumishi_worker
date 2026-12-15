@@ -103,7 +103,11 @@ def register_gundua(agent, deliverables, archive=None, pending_questions=None):
                 elif filename == "preview.png":
                     artifact.update(kind="raster_image", name=result["title"], bbox=result["bbox"],
                                     legend=result["legend"])
-                elif filename.endswith(".tif"):
+                elif filename == "sentinel-rgb.png":
+                    artifact.update(kind="raster_image", name="Aperçu satellite Sentinel-2", bbox=result["bbox"])
+                elif filename.endswith((".png", ".jpg", ".jpeg", ".webp")):
+                    artifact.update(kind="raster_image")
+                elif filename.endswith((".tif", ".tiff")):
                     artifact.update(kind="raster_geotiff")
                 artifacts.append(artifact)
             if archive:
