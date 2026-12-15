@@ -23,6 +23,7 @@ services:
       MTUMISHI_HTTP_ENABLED: ${MTUMISHI_HTTP_ENABLED:-1}
       MTUMISHI_HTTP_PORT: ${MTUMISHI_HTTP_PORT:-8000}
       MTUMISHI_REQUIRE_AUTH: ${MTUMISHI_REQUIRE_AUTH:-0}
+      MTUMISHI_LAB_ENABLED: ${MTUMISHI_LAB_ENABLED:-0}
       GEOCODING_API_URL: ${GEOCODING_API_URL:-https://nominatim.openstreetmap.org}
       GEOCODING_API_KEY: ${GEOCODING_API_KEY:-}
       # --- Automated Geospatial Ingestion Scheduler ---
