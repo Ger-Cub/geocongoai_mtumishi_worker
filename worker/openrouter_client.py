@@ -242,11 +242,6 @@ class OpenRouterRuntime(BaseRuntime):
         return bool(self.api_key)
 
     @staticmethod
-    def _build_system_prompt(context: GeoSpatialContext) -> str:
-        from geocongoai.mtumishi.policy import SYSTEM
-        return SYSTEM
-
-    @staticmethod
     def _tools_to_openai_schema(tools: List[GeoTool]) -> List[Dict[str, Any]]:
         schemas = []
         for tool in tools:
@@ -320,15 +315,8 @@ class OpenRouterRuntime(BaseRuntime):
         context: GeoSpatialContext,
         memory: MtumishiMemory,
     ) -> List[Dict[str, Any]]:
-        messages: List[Dict[str, Any]] = [
-            {"role": "system", "content": self._build_system_prompt(context)}
-        ]
-        from geocongoai.mtumishi.policy import history, context_data
-        messages.extend(history(memory.messages))
-        data = context_data(context)
-        content = [{"type": "text", "text": data}, {"type": "text", "text": prompt}] if data else prompt
-        messages.append({"role": "user", "content": content})
-        return messages
+        from geocongoai.mtumishi.policy import openrouter_messages
+        return openrouter_messages(prompt, context, memory)
 
     async def _run_candidate(
         self,
