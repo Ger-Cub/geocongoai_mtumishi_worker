@@ -1,0 +1,7 @@
+# Only the pinned SDK distribution belongs in the worker image.
+SDK_Python_GeoCongoAI/
+.git/
+.venv/
+.env
+.env.*
+**/__pycache__/
