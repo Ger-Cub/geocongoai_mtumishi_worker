@@ -1,7 +1,7 @@
 """Tests for Phase 12 bis headless PyQGIS processing and cartographic engine."""
 from __future__ import annotations
 
-import shutil
+import subprocess
 from unittest import TestCase, skipUnless
 
 from geocongoai.mtumishi import Mtumishi
@@ -11,7 +11,13 @@ from worker.qgis_engine.executor import execute_qgis_operation
 from worker.qgis_engine.geometry import suggest_utm_epsg, validate_geojson_geometry
 from worker.qgis_engine.symbology import PALETTES, get_legend_definition
 
-HAS_SYSTEM_PYQGIS = shutil.which("qgis") is not None
+try:
+    HAS_SYSTEM_PYQGIS = subprocess.run(
+        ["/usr/bin/python3", "-I", "-c", "from qgis.core import QgsApplication"],
+        capture_output=True, timeout=20,
+    ).returncode == 0
+except (OSError, subprocess.TimeoutExpired):
+    HAS_SYSTEM_PYQGIS = False
 
 POLYGON_A = {
     "type": "Polygon",
