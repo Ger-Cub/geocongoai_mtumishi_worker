@@ -30,6 +30,8 @@ class ChatMessageResponse(BaseModel):
     is_conversational: bool = False
     runtime_used: str = "native"
     steps: List[Dict[str, Any]] = Field(default_factory=list)
+    sources: List[Dict[str, Any]] = Field(default_factory=list)
+    unknown_citations: List[int] = Field(default_factory=list)
     thoughts: List[str] = Field(default_factory=list)
     qgis_scripts: List[str] = Field(default_factory=list)
     execution_ms: float = 0.0
@@ -53,8 +55,8 @@ def chat_health() -> Dict[str, Any]:
 def fast_chat(req: ChatMessageRequest) -> ChatMessageResponse:
     """Execute a synchronous conversational or analytical query without blocking on the DB queue."""
     t0 = time.time()
-    prompt = req.prompt.strip()
-    if not prompt:
+    prompt = req.prompt
+    if not prompt.strip():
         raise HTTPException(status_code=400, detail="Prompt vide")
 
     # 1. Vérification intention conversationnelle (salutations, politesse, aide, identité)
@@ -72,7 +74,7 @@ def fast_chat(req: ChatMessageRequest) -> ChatMessageResponse:
 
         config = load_config()
         model = req.model_name or config.default_model_name
-        use_openrouter = is_openrouter_model(model)
+        use_openrouter = not is_conversational and is_openrouter_model(model)
         runtime_kwargs = {
             "model_name": model,
             "api_key": config.gemini_api_key,
@@ -80,7 +82,7 @@ def fast_chat(req: ChatMessageRequest) -> ChatMessageResponse:
             "workspaces": [],
         }
         mtumishi = Mtumishi(
-            runtime_type="native" if use_openrouter else "antigravity",
+            runtime_type="native" if is_conversational or use_openrouter else "antigravity",
             qgis_rpc_port=config.qgis_rpc_port,
             runtime_kwargs=runtime_kwargs,
         )
@@ -92,17 +94,16 @@ def fast_chat(req: ChatMessageRequest) -> ChatMessageResponse:
             )
             mtumishi.runtime_type = "openrouter"
             mtumishi.planner.runtime = mtumishi.runtime
-        result = mtumishi.run(prompt)
+        from worker.runtime import build_context, restore_history
+        from worker.pekua import register_pekua_tools
+        register_pekua_tools(mtumishi)
+        restore_history(mtumishi, req.context or {})
+        result = mtumishi.run(prompt, context_override=build_context(req.context or {}))
         if getattr(result.status, "value", result.status) in ("error", "failed"):
             raise HTTPException(status_code=503, detail=MODEL_UNAVAILABLE_MESSAGE)
         reply = result.summary or "Analyse terminée."
         exec_ms = round((time.time() - t0) * 1000, 2)
         meta = getattr(result, "metadata", None) or {}
-        thoughts = [
-            ev.content
-            for ev in (meta.get("events") or [])
-            if getattr(getattr(ev, "type", None), "value", None) == "thought" and getattr(ev, "content", "")
-        ]
         return ChatMessageResponse(
             status="completed",
             reply=reply,
@@ -110,7 +111,7 @@ def fast_chat(req: ChatMessageRequest) -> ChatMessageResponse:
             is_conversational=is_conversational,
             runtime_used=meta.get("runtime") or mtumishi.runtime_type,
             steps=getattr(result, "steps", []) or [],
-            thoughts=thoughts,
+            **mtumishi.answer_references.finish(reply),
             qgis_scripts=getattr(result, "qgis_scripts", []) or [],
             execution_ms=exec_ms,
             used_model=meta.get("used_model") or getattr(mtumishi.runtime, "model_name", model),

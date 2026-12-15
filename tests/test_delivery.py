@@ -123,7 +123,9 @@ class DeliveryTests(unittest.TestCase):
         agent = Mtumishi(runtime_type="native")
 
         async def stream(prompt, context_override=None):
-            self.assertIn(QGIS_AREA_TOOL, prompt)
+            self.assertEqual(prompt, self.run.prompt)
+            from geocongoai.mtumishi.policy import SYSTEM
+            self.assertIn(QGIS_AREA_TOOL, SYSTEM)
             self.assertEqual(context_override.metadata["geometry"], polygon)
             tool = agent.registry.get_tool(QGIS_AREA_TOOL)
             yield GeoTraceEvent.tool_call(tool.name, {})

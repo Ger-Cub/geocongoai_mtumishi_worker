@@ -243,14 +243,8 @@ class OpenRouterRuntime(BaseRuntime):
 
     @staticmethod
     def _build_system_prompt(context: GeoSpatialContext) -> str:
-        context_payload = context.to_dict()
-        return (
-            "Tu es Mtumishi, l'orchestrateur agentique de GeoCongoAI. "
-            "Utilise les GeoTools fournis lorsque la requête nécessite une action géospatiale, "
-            "géologique ou de recherche, réutilise le contexte fourni et réponds en français "
-            "de manière claire, structurée et concise. "
-            f"Contexte actif: {json.dumps(context_payload, ensure_ascii=False, default=str)}"
-        )
+        from geocongoai.mtumishi.policy import SYSTEM
+        return SYSTEM
 
     @staticmethod
     def _tools_to_openai_schema(tools: List[GeoTool]) -> List[Dict[str, Any]]:
@@ -329,11 +323,11 @@ class OpenRouterRuntime(BaseRuntime):
         messages: List[Dict[str, Any]] = [
             {"role": "system", "content": self._build_system_prompt(context)}
         ]
-        for msg in memory.messages[-40:]:
-            role = msg.get("role", "user")
-            if role in ("user", "assistant", "system"):
-                messages.append({"role": role, "content": msg.get("content", "")})
-        messages.append({"role": "user", "content": prompt})
+        from geocongoai.mtumishi.policy import history, context_data
+        messages.extend(history(memory.messages))
+        data = context_data(context)
+        content = [{"type": "text", "text": data}, {"type": "text", "text": prompt}] if data else prompt
+        messages.append({"role": "user", "content": content})
         return messages
 
     async def _run_candidate(

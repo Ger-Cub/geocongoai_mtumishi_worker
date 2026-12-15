@@ -1,4 +1,5 @@
 """Expose the Pekua web endpoints to Mtumishi through the GeoCongo SDK."""
+from worker.references import References
 from datetime import date
 from threading import Lock
 from typing import Optional
@@ -8,6 +9,7 @@ from geocongoai.mtumishi.tools import GeoTool
 
 def register_pekua_tools(agent, *, allow_formation: bool = False) -> None:
     client = agent.client
+    refs = agent.answer_references = References()
 
     def authenticated_client():
         if client is None:
@@ -16,7 +18,7 @@ def register_pekua_tools(agent, *, allow_formation: bool = False) -> None:
 
     def ask_rag(query: str, language: str = "fr") -> dict:
         result = authenticated_client().ask_rag(query=query, language=language)
-        return {"answer": result.answer, "sources": [source.to_dict() for source in result.sources]}
+        return {"answer": result.answer, "sources": refs.register([source.to_dict() for source in result.sources], "pekua_ask_rag")}
 
     def search_documents(
         query: str,
@@ -28,12 +30,12 @@ def register_pekua_tools(agent, *, allow_formation: bool = False) -> None:
         result = authenticated_client().search_documents(
             query=query, domain=domain, province=province, category=category, limit=limit,
         )
-        return {"total": result.total_found, "results": [document.to_dict() for document in result.results],
+        return {"total": result.total_found, "results": refs.register([document.to_dict() for document in result.results], "pekua_search_documents"),
                 "filters": result.applied_filters}
 
     def search_catalog(query: str, type: str = "all", province: Optional[str] = None) -> dict:
         result = authenticated_client().search_geological(query=query, type=type, province=province)
-        return {"total": result.total_found, "results": [item.raw_data for item in result.results]}
+        return {"total": result.total_found, "results": refs.register([item.raw_data for item in result.results], "pekua_search_catalog")}
 
     for name, handler in (("pekua_ask_rag", ask_rag), ("pekua_search_documents", search_documents)):
         tool = agent.registry.get_tool(name)

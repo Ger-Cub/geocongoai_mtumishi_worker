@@ -63,11 +63,20 @@ def build_context(raw_context: Dict[str, Any]) -> GeoSpatialContext:
     """Build a `GeoSpatialContext` from the job payload."""
     payload = dict(raw_context or {})
     metadata = dict(payload.get("metadata") or {})
-    for key in ("environment", "client", "geometry", "area_km2", "points_count"):
+    for key in ("environment", "client", "geometry", "area_km2", "points_count", "attachment", "user_question", "original_prompt", "gundua_study"):
         if key in payload:
             metadata[key] = payload[key]
     payload["metadata"] = metadata
     return GeoSpatialContext.from_dict(payload)
+
+
+def restore_history(agent, context):
+    from geocongoai.mtumishi.policy import history
+    messages = context.get("conversation_history")
+    if isinstance(messages, list):
+        agent.memory.clear()
+        for msg in history(messages):
+            agent.memory.add_message(msg["role"], msg["content"])
 
 
 def estimate_final_units(run: LeasedRun, result: Dict[str, Any]) -> int:
@@ -213,13 +222,9 @@ def execute_run(
             handler=forest_change,
         ))
 
-    # Add environment contextual hint for the agent prompt if in Web mode
     execution_prompt = run.prompt
-    if is_web and not is_conversational:
-        execution_prompt = (
-            "[Contexte d'exécution : Application Web GeoCongo AI. Tu es exécuté sur l'interface cartographique web (pas dans QGIS Desktop). Pour mesurer la superficie de la zone dessinée, utilise qgis_headless_measure_area si disponible. Pour une comparaison de déforestation ou de végétation entre deux années, utilise sentinel2_forest_change si disponible. Concentre-toi sur l'imagerie satellitaire (STAC), la géologie (Pekua) et la détection d'indices minéraux/végétaux (Gundua) pour affichage sur la carte interactive.]\n\n"
-            + run.prompt
-        )
+    if mtumishi is not None:
+        restore_history(mtumishi, context)
 
     try:
         if direct_forest:
@@ -315,6 +320,7 @@ def execute_run(
         "status": status,
         "analysisType": study if report_requested else None,
         "sdk_status": sdk_status,
+        **(mtumishi.answer_references.finish(summary) if mtumishi is not None else {}),
         "deliverables": deliverables,
         "summary": summary,
         "steps": cleaned_steps,

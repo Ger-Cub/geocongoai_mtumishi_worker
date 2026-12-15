@@ -31,6 +31,7 @@ from worker.pekua import register_pekua_tools
 from worker.runtime import (
     QGIS_AREA_TOOL,
     build_context,
+    restore_history,
     measure_web_area,
     tool_failure,
 )
@@ -162,7 +163,7 @@ def _get_or_create_session(
     """Create a request-scoped agent with memory scoped to its verified owner."""
     expected_runtime = "openrouter" if (runtime_type != "native" and is_openrouter_model(model_name)) else runtime_type
     session_key = (user_id, session_id)
-    previous_memory = _SESSIONS.get(session_key)
+    previous_memory = _SESSIONS.get(session_key) if user_id else None
 
     runtime_kwargs: Dict[str, Any] = {"model_name": model_name}
     if expected_runtime == "antigravity":
@@ -185,7 +186,8 @@ def _get_or_create_session(
         inst.runtime_type = "openrouter"
         inst.planner.runtime = inst.runtime
     if previous_memory is not None:
-        inst.memory = previous_memory
+        for msg in previous_memory.messages:
+            inst.memory.add_message(msg["role"], msg["content"])
     # Strip desktop-only QGIS / dev tools for Web sessions
     if hasattr(inst, "registry") and hasattr(inst.registry, "_tools"):
         inst.registry._tools = {
@@ -194,8 +196,9 @@ def _get_or_create_session(
             if not name.startswith(("qgis_", "dev_"))
         }
 
-    _SESSIONS[session_key] = inst.memory
-    _SESSIONS.move_to_end(session_key)
+    if user_id:
+        _SESSIONS[session_key] = inst.memory
+        _SESSIONS.move_to_end(session_key)
     while len(_SESSIONS) > _MAX_SESSIONS:
         _SESSIONS.popitem(last=False)
     return inst
@@ -488,8 +491,8 @@ async def stream_agent(
     authorization: Optional[str] = Header(default=None),
 ) -> StreamingResponse:
     """Stream Mtumishi thoughts, tool calls, map layers, artifacts, questions, and text via SSE."""
-    prompt = req.prompt.strip()
-    if not prompt:
+    prompt = req.prompt
+    if not prompt.strip():
         raise HTTPException(status_code=400, detail="Prompt vide")
 
     config = load_config()
@@ -502,7 +505,9 @@ async def stream_agent(
     session_id = req.session_id or str(uuid.uuid4())
     context_dict = req.context or {}
     geometry = context_dict.get("geometry") if isinstance(context_dict, dict) else None
-    runtime_type = "antigravity"
+    from geocongoai.mtumishi.runtimes.native import _detect_conversational_intent
+    simple = not any(context_dict.get(k) for k in ("attachment", "user_question", "gundua_study"))
+    runtime_type = "native" if simple and _detect_conversational_intent(prompt) else "antigravity"
     model_name = req.model_name or config.default_model_name
 
     async def event_generator() -> AsyncIterator[str]:
@@ -517,34 +522,11 @@ async def stream_agent(
         pending_questions: List[Dict[str, Any]] = []
         pending_deliverables: List[Dict[str, Any]] = []
 
-        execution_prompt = (
-            "[Contexte d'exécution : Application Web GeoCongo AI. "
-            "Choisis le plus petit ensemble d’outils nécessaire. Une demande simple n’exige aucun outil. "
-            "Pour une analyse géographique, localise la zone seulement si l’emprise manque, puis appelle l’analyse adaptée. "
-            "Pour de nouveaux glissements, utilise l’analyse Gundua de glissements. "
-            "Une recherche de scènes, des indices génériques ou une prédiction lithologique ne prouvent pas un glissement. "
-            "Ne répète pas un appel identique qui a échoué. "
-            "Si un outil échoue, termine avec les sources et couches confirmées quand elles restent utiles. "
-            "Précise ce qui manque et signale explicitement toute étape indispensable bloquée. "
-            "Ne présente jamais une analyse, une carte ou une détection comme réalisée sans résultat d’outil qui la confirme. "
-            "Utilise zoom_to_place uniquement si une carte interactive est ouverte et que l’utilisateur demande un recentrage. "
-            "Si une emprise est ambiguë ou une opération est coûteuse, pose une question via ask_user_confirmation.]\n\n"
-            + prompt
-        )
-
-        user_question = context_dict.get("user_question")
-        if isinstance(user_question, str) and user_question.strip():
-            execution_prompt += (
-                "\n\n[Reprise de l’analyse en attente. "
-                "Le message ci-dessus est la réponse de l’utilisateur à la question suivante.]\n"
-                + user_question
-            )
-            original_prompt = context_dict.get("original_prompt")
-            if isinstance(original_prompt, str) and original_prompt.strip():
-                execution_prompt += "\n\nDemande initiale de l’utilisateur :\n" + original_prompt
-
+        execution_prompt = prompt
+        answer = []
+        references = None
         emitted_text = False
-        used_model = model_name
+        used_model = "native" if runtime_type == "native" else model_name
         fallback_used = False
         attempts: List[Dict[str, Any]] = []
         runtime_used = runtime_type
@@ -560,6 +542,7 @@ async def stream_agent(
                     user_id=user_id,
                     tool_client=tool_client,
                 )
+                restore_history(agent, context_dict)
                 _register_web_tools(agent, geometry, pending_questions, pending_deliverables)
                 if context_dict.get("source") == "chat":
                     agent.registry._tools.pop("zoom_to_place", None)
@@ -574,7 +557,7 @@ async def stream_agent(
 
             async def run_models():
                 nonlocal mtumishi, runtime_used, used_model, fallback_used
-                can_fallback = model_name == _FREE_ROUTER_MODEL
+                can_fallback = runtime_type != "native" and model_name == _FREE_ROUTER_MODEL
                 async with aclosing(_stream_with_tool_results(mtumishi, execution_prompt, ctx)) as primary:
                     async for event in primary:
                         if event.type.value in {"tool_call", "tool_result", "text"}:
@@ -608,7 +591,7 @@ async def stream_agent(
                     attempts = meta["attempts"]
 
                 if ev_type == "thought" and ev.content:
-                    yield _sse_event("thought", {"content": ev.content})
+                    return
                 elif ev_type == "tool_call":
                     tool_name = str(meta.get("tool") or "tool")
                     if not tool_name.startswith("dev_"):
@@ -634,6 +617,7 @@ async def stream_agent(
                         for artifact in artifacts:
                             yield _sse_event("artifact", artifact)
                 elif ev_type == "text" and ev.content and not pending_questions:
+                    answer.append(ev.content)
                     emitted_text = True
                     yield _sse_event("text", {"content": ev.content})
                 elif ev_type == "status" and ev.content:
@@ -662,6 +646,7 @@ async def stream_agent(
                 logger.exception("Error during Mtumishi execution session=%s", session_id)
                 yield _sse_event("error", {"message": "L’exécution de Mtumishi a été interrompue."})
 
+            references = getattr(mtumishi, "answer_references", None)
             if pending_questions:
                 yield _sse_event("question", pending_questions[0])
 
@@ -695,6 +680,7 @@ async def stream_agent(
 
         yield _sse_event("done", {
             "session_id": session_id,
+            **(references.finish("".join(answer)) if references else {}),
             "runtime_used": runtime_used,
             "used_model": used_model,
             "requested_model": model_name,
