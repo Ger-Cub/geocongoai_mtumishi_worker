@@ -114,3 +114,14 @@ class CollaborativePlanning(TestCase):
         result = check.execute(analysis_type="mineral_detection", bbox=[25.31,-10.87,25.62,-10.72])
         self.assertTrue(result["fits"])
         self.assertEqual(questions, [])
+
+    def test_reversed_dates_corrected_once_and_cloud_failure_kept(self):
+        from worker.tool_recovery import analyze_with_diagnostics, NO_SCENE
+        from unittest.mock import Mock
+        analyze = Mock(side_effect=[ValueError("Dates inversées"),ValueError(NO_SCENE)])
+        result = analyze_with_diagnostics(analyze, "mineral_detection", [10.4,-11,10.6,-10.8],
+                                          "2026-05-31/2026-05-01", 3, "/tmp")
+        self.assertEqual(analyze.call_count, 2)
+        self.assertEqual(analyze.call_args.args[2], "2026-05-01/2026-05-31")
+        self.assertEqual(result["error"], NO_SCENE)
+        self.assertEqual(result["period"], "2026-05-01/2026-05-31")

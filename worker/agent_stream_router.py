@@ -23,7 +23,8 @@ from geocongoai import GeoCongoClient, Mtumishi
 from geocongoai.mtumishi.events import GeoTraceEvent
 from geocongoai.mtumishi.memory import MtumishiMemory
 from geocongoai.mtumishi.tools import GeoTool
-from worker.gundua import SUMMARY_ONLY, register_gundua
+from worker.gundua import register_gundua
+from worker.tool_recovery import SUMMARY_ONLY, data_question, gundua_failure
 from worker.laboratory import archiver
 from worker.config import load_config
 from worker.forest_change import analyze_forest_change
@@ -304,8 +305,9 @@ def _register_web_tools(
 
     def _ask_user_confirmation(question: str, options: Optional[List[str]] = None) -> Dict[str, Any]:
         payload = {"question": question, "options": options or []}
-        pending_questions.append(payload)
-        return {"status": "awaiting_user_response", "question": question, "options": payload["options"]}
+        if not pending_questions:
+            pending_questions.append(payload)
+        return {"status": "awaiting_user_response", **pending_questions[0]}
 
     mtumishi.register_tool(
         GeoTool(
@@ -588,6 +590,8 @@ async def stream_agent(
 
         execution_prompt = prompt
         completed_tools = set()
+        unresolved = {}
+        confirmation_running = False
         answer = []
         references = None
         emitted_text = False
@@ -650,7 +654,7 @@ async def stream_agent(
                         yield event
 
             async def relay_event(ev):
-                nonlocal emitted_text, used_model, fallback_used, attempts, zoom_result_sent
+                nonlocal emitted_text, used_model, fallback_used, attempts, zoom_result_sent, confirmation_running
                 ev_type = ev.type.value if hasattr(ev.type, "value") else str(ev.type)
                 meta = ev.metadata or {}
                 if meta.get("used_model"):
@@ -664,27 +668,42 @@ async def stream_agent(
                     return
                 elif ev_type == "tool_call":
                     tool_name = str(meta.get("tool") or "tool")
+                    if tool_name == "ask_user_confirmation":
+                        confirmation_running = True
                     if not tool_name.startswith("dev_"):
                         yield _sse_event("tool_call", {"tool": tool_name, "args": meta.get("args") or {}})
                 elif ev_type == "tool_result":
                     tool_name = str(meta.get("tool") or "tool")
                     if tool_name.startswith("dev_"):
                         return
+                    if tool_name == "ask_user_confirmation":
+                        confirmation_running = False
                     res = meta.get("result")
                     err = tool_failure(res) or (str(res)[:500] if meta.get("status") in ("error", "failed") and isinstance(res, str) else None)
                     status = "error" if err else (meta.get("status") or "success")
                     if isinstance(res, dict) and res.get("status") == "awaiting_user_response":
                         status = "awaiting_user_response"
+                    diagnostic = None
+                    if tool_name == "gundua_analyse_deterministe" and err:
+                        diagnostic = gundua_failure(err, res.get("period") if isinstance(res, dict) else None)
+                        if diagnostic:
+                            res = diagnostic
                     yield _sse_event("tool_result", {"tool": tool_name, "status": status, "result": res, "error": err})
                     if status in ("error", "failed") and not pending_questions:
-                        recovery = _recovery_question(tool_name, err or "")
+                        recovery = data_question(diagnostic) if diagnostic else _recovery_question(tool_name, err or "")
                         if tool_name == "gundua_analyse_deterministe" and "stac_calc_indices" in completed_tools:
                             recovery["question"] = (
                                 "Le calcul des indices spectraux a abouti. " + recovery["question"]
                             )
-                        pending_questions.append(recovery)
+                        # Pause for decisions that change scientific scope. For other
+                        # errors let the runtime see the observation and adjust its call.
+                        if diagnostic or "emprise incompatible" in (err or "").casefold():
+                            pending_questions.append(recovery)
+                        else:
+                            unresolved[tool_name] = recovery
                         return
                     if status == "success":
+                        unresolved.pop(tool_name, None)
                         completed_tools.add(tool_name)
                     if tool_name == "zoom_to_place" and status == "success":
                         zoom_result_sent = True
@@ -722,7 +741,7 @@ async def stream_agent(
                             interrupted = True
                         async for frame in relay_event(ev):
                             yield frame
-                        if pending_questions:
+                        if pending_questions and ev.type.value == "tool_result":
                             break
             except TimeoutError:
                 logger.warning("Mtumishi SSE execution timed out session=%s model=%s", session_id, used_model)
@@ -732,11 +751,16 @@ async def stream_agent(
                 yield _sse_event("error", {"message": "L’exécution de Mtumishi a été interrompue."})
 
             else:
+                if unresolved and not answer and not pending_questions and not interrupted:
+                    pending_questions.append(next(reversed(unresolved.values())))
                 if answer and not pending_questions and not interrupted:
                     _remember(user_id, session_id, [*original_messages, {"role": "user", "content": prompt},
                                                    {"role": "assistant", "content": "".join(answer)}])
             references = getattr(mtumishi, "answer_references", None)
             if pending_questions:
+                if confirmation_running:
+                    yield _sse_event("tool_result", {"tool": "ask_user_confirmation",
+                        "status": "awaiting_user_response", "result": pending_questions[0]})
                 yield _sse_event("question", pending_questions[0])
 
             # Recover outputs from this request if the SDK omitted tool result events.
