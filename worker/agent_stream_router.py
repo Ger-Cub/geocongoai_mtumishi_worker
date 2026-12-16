@@ -310,12 +310,21 @@ def _register_web_tools(
     mtumishi.register_tool(
         GeoTool(
             name="ask_user_confirmation",
-            description="Pose une question de clarification ou demande confirmation avant une analyse lourde. Place chaque choix proposé dans options et garde question pour le contexte et la demande.",
+            description=(
+                "OBLIGATOIRE dès qu'il manque une précision sur un paramètre (période temporelle / dates, zone d'étude, capteur, type d'analyse) "
+                "ou pour demander confirmation avant une analyse lourde : ne pose JAMAIS la question en texte libre, appelle cet outil. "
+                "Place chaque choix concret proposé dans options (ex. pour des dates : '3 derniers mois', 'Année 2024 (2024-01-01/2024-12-31)', "
+                "'Année 2023 (2023-01-01/2023-12-31)') et garde question pour le contexte et la demande."
+            ),
             parameters={
                 "type": "object",
                 "properties": {
                     "question": {"type": "string", "description": "Question claire à poser à l'utilisateur"},
-                    "options": {"type": "array", "items": {"type": "string"}, "description": "Un libellé complet par choix proposé. Utilise un tableau vide pour une question ouverte."},
+                    "options": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Liste de choix concrets et complets proposés à l'utilisateur (ex. périodes, secteurs ou options). Tableau vide uniquement si aucun choix prédéfini n'est pertinent.",
+                    },
                 },
                 "required": ["question", "options"],
             },

@@ -63,22 +63,6 @@ def register_pekua_tools(agent, *, allow_formation: bool = False) -> None:
         handler=search_catalog,
     ))
 
-    def search_satellite(query: str, limit: int = 8) -> dict:
-        from worker.geospatial_rag.router import TextSearchRequest, search_by_text
-
-        return search_by_text(TextSearchRequest(query=query, match_count=limit))
-
-    agent.register_tool(GeoTool(
-        name="pekua_search_satellite",
-        description="Recherche par description des scènes satellites indexées dans Pekua.",
-        parameters={
-            "type": "object",
-            "properties": {"query": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 8}},
-            "required": ["query"],
-        },
-        handler=search_satellite,
-    ))
-
     if not allow_formation:
         return
 
