@@ -117,3 +117,48 @@ class AgentStreamTests(unittest.IsolatedAsyncioTestCase):
         _, frames = await self.run_stream(primary, request=request, check=check)
         self.assertIn("aucune cible confirmée", frames)
         self.assertNotIn("event: tool_call", frames)
+
+    async def test_cloud_limit_reports_actual_period_and_concrete_alternative(self):
+        async def primary():
+            yield GeoTraceEvent.tool_result("gundua_analyse_deterministe", {
+                "error": "Aucune acquisition Sentinel-2 sous 20 % de nuages",
+                "period": "2026-05-01/2026-05-31",
+            })
+            yield GeoTraceEvent.text("Seuil supposé de 15 %")
+        _, frames = await self.run_stream(primary)
+        question = frames.split("event: question")[1]
+        self.assertIn("20 %", question)
+        self.assertIn("2026-03-31/2026-04-30", question)
+        self.assertNotIn("15 %", frames)
+
+    async def test_adjusted_call_can_succeed_without_a_question(self):
+        async def primary():
+            yield GeoTraceEvent.tool_result("stac_calc_indices", "Argument invalide", status="error")
+            yield GeoTraceEvent.tool_call("stac_calc_indices", {"indices": ["NDVI"]})
+            yield GeoTraceEvent.tool_result("stac_calc_indices", {"status": "success"})
+            yield GeoTraceEvent.text("Calcul terminé.")
+        _, frames = await self.run_stream(primary)
+        self.assertNotIn("event: question", frames)
+        self.assertIn("Calcul terminé", frames)
+
+    async def test_openrouter_reuses_error_until_arguments_change(self):
+        import httpx
+        from geocongoai.mtumishi.context import GeoSpatialContext
+        from geocongoai.mtumishi.memory import MtumishiMemory
+        from unittest.mock import Mock
+        handler = Mock(side_effect=[{"error":"Paramètre invalide"}, {"status":"success"}])
+        tool = router.GeoTool(name="test", description="test", parameters={"type":"object"}, handler=handler)
+        def reply(value):
+            msg = {"content":"OK"} if not value else {"tool_calls":[{"id":"id", "function":{
+                "name":"test","arguments":'{"value":'+str(value)+'}'}}]}
+            return httpx.Response(200, json={"choices":[{"message":msg}]})
+        client = SimpleNamespace(post=AsyncMock(side_effect=[reply(i) for i in (1,1,2,None)]))
+        steps = []
+        async def inline(fn, **kwargs):
+            return fn(**kwargs)
+        with patch.object(asyncio, "to_thread", inline):
+            result = await router.OpenRouterRuntime(api_key="dummy")._run_candidate(
+                client, "test", [], [tool], GeoSpatialContext(), MtumishiMemory(), steps)
+        self.assertTrue(result["ok"])
+        self.assertEqual([c.kwargs["value"] for c in handler.call_args_list], [1,2])
+        self.assertEqual([s["status"] for s in steps], ["error","success"])
