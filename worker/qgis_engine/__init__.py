@@ -10,6 +10,7 @@ def register_qgis_engine_tools(
     mtumishi: Any,
     deliverables: Optional[List[Dict[str, Any]]] = None,
     default_geometry: Optional[Dict[str, Any]] = None,
+    archive=None,
 ) -> None:
     """Register the 8 specialized headless PyQGIS tools on an Mtumishi instance."""
     from geocongoai.mtumishi.tools import GeoTool
@@ -21,7 +22,7 @@ def register_qgis_engine_tools(
         return payload
 
     def _run_and_collect(operation: str, payload: Dict[str, Any]) -> Dict[str, Any]:
-        result = execute_qgis_operation(operation, payload)
+        result = execute_qgis_operation(operation, payload, deliverables=deliverables, archive=archive)
         if deliverables is not None and isinstance(result, dict) and isinstance(result.get("geojson"), dict):
             deliverables.append({
                 "name": f"QGIS · {operation}",
@@ -99,7 +100,7 @@ def register_qgis_engine_tools(
             },
             "required": ["style_name"],
         },
-        handler=lambda **kwargs: execute_qgis_operation("apply_style", _with_default_geom(kwargs)),
+        handler=lambda **kwargs: _run_and_collect("apply_style", _with_default_geom(kwargs)),
     ))
 
     mtumishi.register_tool(GeoTool(
@@ -116,7 +117,7 @@ def register_qgis_engine_tools(
                 "crs": {"type": "string"},
             },
         },
-        handler=lambda **kwargs: execute_qgis_operation("export_map", _with_default_geom(kwargs)),
+        handler=lambda **kwargs: _run_and_collect("export_map", _with_default_geom(kwargs)),
     ))
 
     mtumishi.register_tool(GeoTool(
@@ -132,7 +133,7 @@ def register_qgis_engine_tools(
                 "crs": {"type": "string"},
             },
         },
-        handler=lambda **kwargs: execute_qgis_operation("create_project", _with_default_geom(kwargs)),
+        handler=lambda **kwargs: _run_and_collect("create_project", _with_default_geom(kwargs)),
     ))
 
     mtumishi.register_tool(GeoTool(
@@ -149,5 +150,5 @@ def register_qgis_engine_tools(
                 "crs": {"type": "string"},
             },
         },
-        handler=lambda **kwargs: execute_qgis_operation("generate_atlas", _with_default_geom(kwargs)),
+        handler=lambda **kwargs: _run_and_collect("generate_atlas", _with_default_geom(kwargs)),
     ))

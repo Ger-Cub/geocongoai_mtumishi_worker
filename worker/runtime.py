@@ -14,7 +14,7 @@ from typing import Any, Callable, Dict, Optional
 from geocongoai import GeoSpatialContext, Mtumishi
 from geocongoai.mtumishi.tools import GeoTool
 from worker.gundua import register_gundua
-from worker.laboratory import archiver
+from worker.laboratory import archiver, offload_inline_exports
 from geocongoai.mtumishi.events import GeoTraceEvent
 from geocongoai.mtumishi.planner import MtumishiResult
 try:
@@ -152,6 +152,7 @@ def execute_run(
     unsupported_direct = direct_requested and not direct_forest
     geometry = context.get("geometry")
     generated_deliverables = []
+    archive = archiver(config, run.user_id, run.id)
 
     def forest_change(before_year: int, after_year: int) -> Dict[str, Any]:
         if not isinstance(geometry, dict):
@@ -191,7 +192,7 @@ def execute_run(
             runtime_kwargs=runtime_kwargs,
         )
         register_pekua_tools(mtumishi)
-        register_gundua(mtumishi, generated_deliverables, archiver(config, run.user_id, run.id))
+        register_gundua(mtumishi, generated_deliverables, archive)
 
     # The hosted worker has no access to a desktop project, regardless of client metadata.
     if hasattr(mtumishi, "registry") and hasattr(mtumishi.registry, "_tools"):
@@ -206,6 +207,7 @@ def execute_run(
         register_qgis_engine_tools(
             mtumishi,
             generated_deliverables,
+            archive=archive,
             default_geometry=geometry if isinstance(geometry, dict) else None,
         )
     if mtumishi is not None and is_web and not is_conversational and geometry:
@@ -321,6 +323,10 @@ def execute_run(
             status = "failed"
             summary += "\n\nLe rapport PDF n’a pas pu être généré. Les données disponibles restent accessibles."
     if generated_deliverables:
+        delivery = {}
+        offload_inline_exports(archive, generated_deliverables, delivery, "rapport")
+        if delivery.get("delivery_error"):
+            summary += "\n\n" + delivery["delivery_error"]
         deliverables = [deliverables, *generated_deliverables]
 
     return {

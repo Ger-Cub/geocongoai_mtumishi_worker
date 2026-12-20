@@ -8,6 +8,7 @@ from geocongoai import gundua_engine
 from geocongoai.mtumishi.tools import GeoTool
 
 
+from worker.laboratory import INLINE_LIMIT, mark_unavailable
 from worker.tool_recovery import SUMMARY_ONLY, analyze_with_diagnostics
 
 
@@ -90,19 +91,38 @@ def register_gundua(agent, deliverables, archive=None, pending_questions=None):
             if manifest != json.loads(json.dumps({k: v for k, v in result.items() if k != "status"})):
                 raise ValueError("Manifeste différent du résultat")
             validate(folder, manifest)
+            version = None
+            if archive:
+                try:
+                    version = archive(folder, manifest)
+                    result["laboratory"] = {"state": "ready", "version": version}
+                except Exception:
+                    # Keep the scientific result downloadable, never expose signed URLs in errors.
+                    result["laboratory"] = {"state": "unconfirmed", "warning": "Sauvegarde non confirmée."}
+            archived = {item["name"] for item in manifest["artifacts"]} if version else set()
+            unavailable = []
             artifacts = []
             for filename in files:
-                content = (folder / filename).read_bytes()
-                if not content:
+                path = folder / filename
+                size = path.stat().st_size
+                if not size:
                     raise ValueError("Fichier Gundua vide")
                 artifact = dict(kind="file", fileName=filename, name=filename,
-                                analysisType=result["study"], sizeBytes=len(content),
-                                contentBase64=b64encode(content).decode("ascii"))
+                                analysisType=result["study"], sizeBytes=size)
+                if size > INLINE_LIMIT:
+                    if filename not in archived:
+                        unavailable.append(filename)
+                        continue
+                    artifact["labVersion"] = version
+                    artifacts.append(artifact)
+                    continue
+                content = path.read_bytes()
+                if not filename.endswith(".geojson"):
+                    artifact["contentBase64"] = b64encode(content).decode("ascii")
                 if filename.endswith(".geojson"):
                     collection = json.loads(content)
                     if collection["type"] != "FeatureCollection" or len(collection["features"]) != result["vector"]["count"]:
                         raise ValueError("Couche vectorielle Gundua incohérente")
-                    artifact.pop("contentBase64")
                     artifact.update(kind="vector_geojson", geojson=collection, crs="EPSG:4326")
                 elif filename == "preview.png":
                     artifact.update(kind="raster_image", name=result["title"], bbox=result["bbox"],
@@ -114,12 +134,8 @@ def register_gundua(agent, deliverables, archive=None, pending_questions=None):
                 elif filename.endswith((".tif", ".tiff")):
                     artifact.update(kind="raster_geotiff")
                 artifacts.append(artifact)
-            if archive:
-                try:
-                    result["laboratory"] = {"state": "ready", "version": archive(folder, manifest)}
-                except Exception:
-                    # Keep the scientific result downloadable, never expose signed URLs in errors.
-                    result["laboratory"] = {"state": "unconfirmed", "warning": "Sauvegarde non confirmée. Téléchargez les fichiers."}
+            if unavailable:
+                mark_unavailable(result, unavailable)
             deliverables.extend(artifacts)
             return result
 

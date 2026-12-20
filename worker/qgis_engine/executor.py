@@ -1,6 +1,7 @@
 """Isolated headless PyQGIS subprocess executor and operation dispatcher."""
 from __future__ import annotations
 
+from base64 import b64encode
 import hashlib
 import json
 import logging
@@ -20,14 +21,19 @@ RENDER_OPERATIONS = {"export_map", "create_project", "generate_atlas"}
 def _file_meta(path_str: Optional[str]) -> Optional[Dict[str, Any]]:
     if not path_str:
         return None
-    p = Path(path_str)
-    if not p.is_file():
-        return None
-    data = p.read_bytes()
+    p = Path(path_str).resolve()
+    relative = p.relative_to((Path.cwd() / "artifacts").resolve())
+    if not p.is_file() or not p.stat().st_size:
+        raise ValueError("Export QGIS vide ou introuvable")
+    digest = hashlib.sha256()
+    with p.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
     return {
+        "_artifact": str(relative),
         "name": p.name,
-        "size_bytes": len(data),
-        "sha256": hashlib.sha256(data).hexdigest(),
+        "size_bytes": p.stat().st_size,
+        "sha256": digest.hexdigest(),
     }
 
 
@@ -96,10 +102,53 @@ def _run_in_qgis(operation: str, payload: Dict[str, Any], output_dir: Path) -> D
         app.exitQgis()
 
 
+def _collect_exports(result, root: Path, deliverables, archive, operation) -> None:
+    """Keep binary data on the artifact stream only, outside model history."""
+    from worker.laboratory import INLINE_LIMIT, archive_exports, mark_unavailable
+
+    paths = {}
+    files = []
+    unavailable = []
+    for key, meta in result.items():
+        if not key.endswith("_meta") or not isinstance(meta, dict):
+            continue
+        relative = meta.pop("_artifact", None)
+        if not relative or deliverables is None:
+            continue
+        path = (root / relative).resolve()
+        path.relative_to(root.resolve())
+        paths[path] = meta
+    version = None
+    if any(path.stat().st_size > INLINE_LIMIT for path in paths):
+        version = archive_exports(archive, list(paths), result, "qgis_" + operation)
+    for path, meta in paths.items():
+        if path.stat().st_size > INLINE_LIMIT:
+            if version:
+                files.append(dict(kind="file", name=path.name, fileName=path.name,
+                                  sizeBytes=path.stat().st_size, labVersion=version))
+            else:
+                unavailable.append(path.name)
+            continue
+        data = path.read_bytes()
+        if not data or hashlib.sha256(data).hexdigest() != meta["sha256"]:
+            raise ValueError("Export QGIS incomplet")
+        files.append(dict(kind="file", name=path.name, fileName=path.name,
+                          sizeBytes=len(data), contentBase64=b64encode(data).decode("ascii")))
+    if deliverables is not None and (files or unavailable):
+        deliverables.extend(files)
+        result["attached_files"] = [item["fileName"] for item in files]
+        result["delivery_note"] = "Citer les pièces jointes par leur nom exact, sans inventer de lien."
+        if unavailable:
+            mark_unavailable(result, unavailable)
+            if not files:
+                result.update(status="error", error=result["delivery_error"])
+
+
 def execute_qgis_operation(
     operation: str,
     payload: Dict[str, Any],
     timeout_seconds: Optional[int] = None,
+    *, deliverables: Optional[list[Dict[str, Any]]] = None, archive=None,
 ) -> Dict[str, Any]:
     """Run an enumerated PyQGIS operation in an isolated offscreen subprocess."""
     if operation not in FAST_OPERATIONS and operation not in RENDER_OPERATIONS:
@@ -127,7 +176,9 @@ def execute_qgis_operation(
                 timeout=timeout,
                 check=True,
             )
-        return json.loads(process.stdout)
+            result = json.loads(process.stdout)
+            _collect_exports(result, Path(workspace) / "artifacts", deliverables, archive, operation)
+            return result
     except subprocess.TimeoutExpired:
         return {"status": "error", "error": f"L'opération PyQGIS '{operation}' a dépassé {timeout} secondes."}
     except (OSError, subprocess.CalledProcessError, ValueError):

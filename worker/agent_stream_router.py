@@ -25,7 +25,7 @@ from geocongoai.mtumishi.memory import MtumishiMemory
 from geocongoai.mtumishi.tools import GeoTool
 from worker.gundua import register_gundua
 from worker.tool_recovery import SUMMARY_ONLY, data_question, gundua_failure
-from worker.laboratory import archiver
+from worker.laboratory import archiver, offload_inline_exports
 from worker.config import load_config
 from worker.forest_change import analyze_forest_change
 from worker.openrouter_client import OpenRouterRuntime, is_openrouter_model
@@ -264,6 +264,7 @@ def _register_web_tools(
     register_qgis_engine_tools(
         mtumishi,
         pending_deliverables,
+        archive=archive,
         default_geometry=geometry if isinstance(geometry, dict) else None,
     )
     if isinstance(geometry, dict):
@@ -279,6 +280,7 @@ def _register_web_tools(
         def _forest_change(before_year: int, after_year: int) -> Dict[str, Any]:
             try:
                 stats, layers = analyze_forest_change(geometry, before_year, after_year)
+                offload_inline_exports(archive, layers, stats, "deforestation")
                 pending_deliverables.extend(layers)
                 return stats
             except ValueError as exc:
@@ -537,6 +539,8 @@ def _split_layers_and_artifacts(items: List[Dict[str, Any]]) -> tuple[List[Dict[
                 "kind": kind or "file",
                 "url": item.get("url"),
                 "contentBase64": item.get("contentBase64"),
+                "labVersion": item.get("labVersion"),
+                "sizeBytes": item.get("sizeBytes"),
                 "geojson": item.get("geojson"),
             })
     return layers, artifacts
