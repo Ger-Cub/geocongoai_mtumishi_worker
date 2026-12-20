@@ -52,3 +52,74 @@ def archiver(config, owner, request_id):
             return save_study(client, config, owner, execution, folder, manifest)
 
     return save
+
+
+# 5,000,000 base64 characters in the shared web parser.
+INLINE_LIMIT = 3_750_000
+
+
+def archive_exports(archive, paths, result, study):
+    """Register one private version before the tool's temporary workspace closes."""
+    import mimetypes
+    import re
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    if archive is None:
+        return None
+    try:
+        with TemporaryDirectory(dir=paths[0].parent) as directory:
+            folder = Path(directory)
+            artifacts = []
+            for path in paths:
+                if not re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]*", path.name):
+                    raise ValueError("Nom de fichier incompatible avec le laboratoire")
+                os.link(path, folder / path.name)
+                digest = hashlib.sha256()
+                with path.open("rb") as stream:
+                    for block in iter(lambda: stream.read(1024 * 1024), b""):
+                        digest.update(block)
+                artifacts.append(dict(name=path.name, sha256=digest.hexdigest(), size_bytes=path.stat().st_size,
+                                      role="file", mime=mimetypes.guess_type(path.name)[0] or "application/octet-stream"))
+            manifest = dict(manifest_version="1.0", study=study, title="Export Mtumishi · " + study,
+                            method=study, artifacts=artifacts)
+            version = archive(folder, manifest)
+            result["laboratory"] = dict(state="ready", version=version)
+            return version
+    except Exception:
+        result["laboratory"] = dict(state="unconfirmed", warning="Sauvegarde R2 non confirmée.")
+        return None
+
+
+def mark_unavailable(result, names):
+    result["delivery_error"] = ("Stockage privé non confirmé. Fichiers indisponibles : " + ", ".join(names)
+                                + ". Vérifier la connexion et le quota ou réduire la taille de l’export.")
+
+
+def offload_inline_exports(archive, items, result, study):
+    """Handle large reports and forest exports from tools that already return base64."""
+    from base64 import b64decode
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    large = [item for item in items if len(item.get("contentBase64") or "") > 5_000_000]
+    if not large:
+        return
+    with TemporaryDirectory() as directory:
+        paths = []
+        for item in large:
+            name = item["fileName"]
+            if Path(name).name != name or name in ("", ".", ".."):
+                raise ValueError("Nom de fichier invalide")
+            path = Path(directory) / name
+            with path.open("xb") as stream:
+                stream.write(b64decode(item.pop("contentBase64"), validate=True))
+            paths.append(path)
+        version = archive_exports(archive, paths, result, study)
+        if version:
+            for item in large:
+                item["labVersion"] = version
+        else:
+            mark_unavailable(result, [path.name for path in paths])
+            for item in large:
+                items.remove(item)

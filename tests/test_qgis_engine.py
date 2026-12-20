@@ -126,12 +126,26 @@ class QgisEngineHeadlessTests(TestCase):
         self.assertIn("qml_meta", res)
 
     def test_export_map_a4_pdf_and_png(self):
-        res = execute_qgis_operation("export_map", {
+        import base64
+        import hashlib
+        files = []
+        agent = Mtumishi(runtime_type="native", qgis_rpc_port=65534, runtime_kwargs={"model_name": "openrouter/free"})
+        register_qgis_engine_tools(agent, files, default_geometry=POLYGON_A)
+        res = agent.registry._tools["qgis_export_map"].handler(**{
             "geojson": POLYGON_A,
             "title": "Test Bukavu",
             "page_format": "A4",
             "style_name": "greenfield",
         })
+        self.assertNotIn("contentBase64", str(res))
+        self.assertNotIn("_artifact", str(res))
+        self.assertCountEqual(res["attached_files"], ["carte.png", "carte.pdf", "greenfield.qml"])
+        self.assertEqual(len(files), 3)
+        for item in files:
+            ext = item["fileName"].split(".")[-1]
+            data = base64.b64decode(item["contentBase64"], validate=True)
+            self.assertEqual(hashlib.sha256(data).hexdigest(), res[ext + "_meta"]["sha256"])
+            self.assertIn({"png": b"\x89PNG", "pdf": b"%PDF", "qml": b"<qgis"}[ext], data[:512])
         self.assertEqual(res["page_format"], "A4")
         self.assertGreater(res["pdf_meta"]["size_bytes"], 1000)
         self.assertGreater(res["png_meta"]["size_bytes"], 1000)

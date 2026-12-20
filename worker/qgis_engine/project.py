@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import zipfile
 from pathlib import Path
 from typing import Any, Dict
@@ -25,6 +26,7 @@ def create_project_payload(payload: Dict[str, Any], output_dir: Path) -> Dict[st
         raise ValueError("Fournissez un objet GeoJSON ('geojson') pour créer le projet QGIS.")
 
     project_slug = str(payload.get("project_name") or "Etude_GeoCongoAI").replace("/", "_")
+    project_slug = re.sub(r"[^a-zA-Z0-9_.-]", "_", project_slug).lstrip(".") or "Etude_GeoCongoAI"
     root = output_dir / project_slug
     for sub in ("vecteurs", "styles", "cartes"):
         (root / sub).mkdir(parents=True, exist_ok=True)
