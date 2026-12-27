@@ -297,8 +297,15 @@ def _register_web_tools(
             )
         )
 
-        def _forest_change(before_year: int, after_year: int) -> Dict[str, Any]:
+        def _forest_change(before_year: int, after_year: int, bbox=None) -> Dict[str, Any]:
             try:
+                # Never replace the selected polygon with model-supplied bounds.
+                if bbox is not None:
+                    from shapely.geometry import shape
+                    bounds = shape(geometry).bounds
+                    if not (isinstance(bbox, (list, tuple)) and len(bbox) == len(bounds) == 4
+                            and all(type(x) in (int, float) and abs(x-y) <= 1e-7 for x,y in zip(bbox, bounds))):
+                        raise ValueError("La zone fournie diffère de la sélection. Utilisez seulement before_year et after_year.")
                 try:
                     stats, layers = analyze_forest_change(geometry, before_year, after_year)
                 except ValueError as exc:
@@ -320,6 +327,7 @@ def _register_web_tools(
                         raise
                 offload_inline_exports(archive, layers, stats, "deforestation")
                 pending_deliverables.extend(layers)
+                stats["forest_outputs"] = [layer.get("kind") for layer in layers]
                 return stats
             except ValueError as exc:
                 return {"status": "error", "error": str(exc)[:500]}
@@ -330,7 +338,7 @@ def _register_web_tools(
         mtumishi.register_tool(
             GeoTool(
                 name="sentinel2_forest_change",
-                description="Compare les composites Sentinel-2 d'août à septembre de deux années sur le polygone dessiné.",
+                description="Compare les composites Sentinel-2 d'août à septembre de deux années sur le polygone dessiné. Fournir uniquement before_year et after_year, sans bbox ni geometry.",
                 parameters={
                     "type": "object",
                     "properties": {
@@ -338,6 +346,7 @@ def _register_web_tools(
                         "after_year": {"type": "integer"},
                     },
                     "required": ["before_year", "after_year"],
+                    "additionalProperties": False,
                 },
                 handler=_forest_change,
             )
@@ -980,7 +989,12 @@ async def stream_agent(
                     if "Bascule vers le runtime natif" in ev.content:
                         yield stream_frame("status", {"message": "Passage au moteur natif."})
                     else:
-                        yield stream_frame("error", {"message": "Le moteur a interrompu la réponse."})
+                        code = getattr(getattr(mtumishi, "runtime", None), "last_run_metadata", {}).get("http_status")
+                        detail = {402: "Le budget ou le crédit disponible ne permet pas de poursuivre.",
+                                  429: "Le modèle reçoit trop de demandes. Réessayez plus tard."}.get(code, "Le modèle n’a pas pu poursuivre la réponse.")
+                        if completed_tools == {"geocode_place"}:
+                            detail = "La localisation a réussi. Aucun résultat d’analyse n’a été confirmé. " + detail
+                        yield stream_frame("error", {"message": detail})
 
             interrupted = False
             try:
@@ -1054,7 +1068,7 @@ async def stream_agent(
                 yield stream_frame("error", {"message": "Interruption de la réponse de Mtumishi."})
 
         if interrupted:
-            outcome = "failed"
+            outcome = "partial" if completed_tools else "failed"
         elif pending_questions:
             outcome = "awaiting_input"
         elif completed_tools and (auth_required_tools or unresolved):

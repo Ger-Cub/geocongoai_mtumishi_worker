@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
+from worker.qgis_engine.symbology import PALETTES
 from worker.qgis_engine.executor import execute_qgis_operation
 
 
@@ -22,6 +23,8 @@ def register_qgis_engine_tools(
         return payload
 
     def _run_and_collect(operation: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        if payload.get("style_name") == "mining.prospectivity":
+            payload["style_name"] = "greenfield"
         result = execute_qgis_operation(operation, payload, deliverables=deliverables, archive=archive)
         if deliverables is not None and isinstance(result, dict) and isinstance(result.get("geojson"), dict):
             deliverables.append({
@@ -95,7 +98,7 @@ def register_qgis_engine_tools(
             "type": "object",
             "properties": {
                 "geojson": {"type": "object"},
-                "style_name": {"type": "string"},
+                "style_name": {"type": "string", "enum": sorted(PALETTES)},
                 "layer_name": {"type": "string"},
             },
             "required": ["style_name"],
@@ -112,7 +115,7 @@ def register_qgis_engine_tools(
                 "geojson": {"type": "object"},
                 "title": {"type": "string"},
                 "location": {"type": "string"},
-                "style_name": {"type": "string"},
+                "style_name": {"type": "string", "enum": sorted(PALETTES)},
                 "page_format": {"type": "string", "enum": ["A4", "A3"]},
                 "crs": {"type": "string"},
             },
@@ -129,7 +132,7 @@ def register_qgis_engine_tools(
                 "geojson": {"type": "object"},
                 "project_name": {"type": "string"},
                 "title": {"type": "string"},
-                "style_name": {"type": "string"},
+                "style_name": {"type": "string", "enum": sorted(PALETTES)},
                 "crs": {"type": "string"},
             },
         },
@@ -144,7 +147,7 @@ def register_qgis_engine_tools(
             "properties": {
                 "geojson": {"type": "object"},
                 "title": {"type": "string"},
-                "style_name": {"type": "string"},
+                "style_name": {"type": "string", "enum": sorted(PALETTES)},
                 "sort_field": {"type": "string"},
                 "max_pages": {"type": "integer"},
                 "crs": {"type": "string"},

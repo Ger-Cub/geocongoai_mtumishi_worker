@@ -177,3 +177,29 @@ class QgisEngineHeadlessTests(TestCase):
         })
         self.assertEqual(res["page_count"], 3)
         self.assertGreater(res["atlas_pdf_meta"]["size_bytes"], 1000)
+
+class WebCartographyTests(TestCase):
+    def test_profile_and_qgis_palette(self):
+        from unittest.mock import patch
+        from worker.web_tools import WebTools
+        from tempfile import TemporaryDirectory
+        import numpy as np
+        import rasterio
+        import base64
+        agent = Mtumishi(runtime_type="native", runtime_kwargs={"model_name":"native"})
+        web = WebTools(agent.registry)
+        tool = web.get_tool("carto_render_raster")
+        self.assertIsNotNone(tool)
+        with TemporaryDirectory() as tmp:
+            path = tmp + "/test.tif"
+            with rasterio.open(path, "w", driver="GTiff", width=2, height=2, count=1,
+                               dtype="float32", crs="EPSG:32735",
+                               transform=rasterio.transform.from_origin(330000,8800000,20,20)) as ds:
+                ds.write(np.array([[0,0.1],[0.2,0.4]], dtype="float32"),1)
+            result = tool.handler(geotiff_path=path, profile="forest.deforestation")
+            self.assertEqual(result["palette"], "geocongoai_forest")
+            self.assertTrue(base64.b64decode(result["raster_overlay"]["contentBase64"]).startswith(b"\x89PNG"))
+        register_qgis_engine_tools(agent)
+        with patch("worker.qgis_engine.execute_qgis_operation", return_value={}) as execute:
+            agent.registry.get_tool("qgis_export_map").handler(style_name="mining.prospectivity")
+            self.assertEqual(execute.call_args.args[1]["style_name"], "greenfield")

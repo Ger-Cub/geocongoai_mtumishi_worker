@@ -51,6 +51,15 @@ class AgentStreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('"fallback": false', frames)
         self.assertNotIn("event: error", frames)
 
+    async def test_geocode_only_is_not_a_completed_analysis(self):
+        async def primary():
+            yield GeoTraceEvent.tool_call("geocode_place", {"query":"Kolwezi"})
+            yield GeoTraceEvent.tool_result("geocode_place", {"status":"success"})
+            yield GeoTraceEvent.error("interruption")
+        _, frames = await self.run_stream(primary)
+        self.assertIn("La localisation a réussi", frames)
+        self.assertIn('"status": "partial"', frames)
+
     async def test_progress_arrives_before_tool_finishes(self):
         queue = asyncio.Queue()
         gate = asyncio.Event()
@@ -427,6 +436,17 @@ class NativeStatusTests(unittest.IsolatedAsyncioTestCase):
             resp_other = client.post("/api/v1/agent/stream", json=payload_other_guest)
             done_other = [json.loads(l[6:]) for l in resp_other.text.splitlines() if l.startswith("data: ") and '"fallback"' in l][-1]
             self.assertEqual(done_other["status"], "failed")
+
+    def test_forest_duplicate_bbox_must_match_selected_polygon(self):
+        from geocongoai import Mtumishi
+        agent = Mtumishi(runtime_type="native", runtime_kwargs={"model_name": "native"})
+        polygon = {"type":"Polygon","coordinates":[[[25,-11],[26,-11],[26,-10],[25,-11]]]}
+        router._register_web_tools(agent, polygon, [], [])
+        tool = agent.registry.get_tool("sentinel2_forest_change")
+        with patch.object(router, "analyze_forest_change", return_value=({"status":"success"}, [])) as run:
+            self.assertEqual(tool.execute(before_year=2020, after_year=2024, bbox=[25,-11,26,-10])["status"], "success")
+            self.assertEqual(tool.execute(before_year=2020, after_year=2024, bbox=[25,-11,27,-10])["status"], "error")
+            run.assert_called_once_with(polygon, 2020, 2024)
 
     def test_register_web_tools_large_polygon_invokes_tiled_engine_with_execution_context(self):
         from geocongoai import Mtumishi

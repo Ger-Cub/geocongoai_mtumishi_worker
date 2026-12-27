@@ -55,3 +55,27 @@ class Live(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(meter.rpc.await_count,2)
         self.assertEqual(Decimal(meter.rpc.await_args.kwargs["p_input_usd"]),Decimal("0.02"))
         self.assertEqual(Decimal(meter.rpc.await_args.kwargs["p_output_usd"]),Decimal("0.03"))
+
+class ForestRun(unittest.IsolatedAsyncioTestCase):
+    async def test_kolwezi_single_turn_with_real_output_names(self):
+        from unittest.mock import patch, AsyncMock
+        from worker.openrouter_client import OpenRouterRuntime
+        runtime = OpenRouterRuntime(api_key="offline")
+        name = "sentinel2_forest_change"
+        tools = [SimpleNamespace(name=n, description=n, parameters={}) for n in (name, "carto_render_raster", "qgis_export_map")]
+        result = dict(before_year=2020, after_year=2024, valid_pixels=9362, region_pixels=9972,
+                      candidate_ha=0.44, candidate_count=5, forest_outputs=["raster_image","raster_geotiff","vector_geojson"])
+        prompt = "Zone sélectionnée : [25,-11,26,-10]. Type d'analyse: deforestation. Kolwezi 2020 et 2024"
+        events = []
+        async def turn(client, payload, key, emit, billing):
+            self.assertEqual([t["function"]["name"] for t in payload["tools"]], [name])
+            emit(SimpleNamespace(type=SimpleNamespace(value="text"), content="déforestation confirmée"))
+            return {"ok":True,"message":{"tool_calls":[{"id":"1","function":{"name":name,"arguments":"{}"}}]}}
+        with patch("worker.openrouter_client._read_turn", side_effect=turn) as model, patch.object(runtime,"_execute_tool",new=AsyncMock(return_value=result)) as tool:
+            response = await runtime._run_candidate(None,"offline",[{"content":[{"text":prompt}]}],tools,None,None,[],events.append)
+        model.assert_awaited_once()
+        self.assertEqual(json.loads(tool.await_args.args[2]), {"before_year":2020,"after_year":2024})
+        text = response["content"]
+        for value in ("0,44","93,88","5 zones","GeoTIFF","GeoJSON","PNG","ne confirme pas"):
+            self.assertIn(value,text)
+        self.assertEqual([e.content for e in events if e.type.value=="text"],[text])

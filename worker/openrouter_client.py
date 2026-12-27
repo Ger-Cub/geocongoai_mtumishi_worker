@@ -288,6 +288,22 @@ async def _read_turn(client, payload, api_key, emit, billing=None):
     return {"ok": True, "message": {"content": "".join(fragments), "tool_calls": list(calls.values())}}
 
 
+def forest_summary(stats):
+    valid, region = stats["valid_pixels"], stats["region_pixels"]
+    area = f"{stats['candidate_ha']:.2f}".replace(".", ",")
+    coverage = f"{100 * valid / region:.2f}".replace(".", ",")
+    labels = {"raster_image": "carte PNG", "raster_geotiff": "GeoTIFF", "vector_geojson": "GeoJSON"}
+    files = ", ".join(labels[k] for k in stats["forest_outputs"] if k in labels)
+    return (
+        f"**Sentinel-2 · août–septembre {stats['before_year']} et {stats['after_year']}**\n\n"
+        f"Pixels comparables : {valid} sur {region} ({coverage} %). "
+        f"La baisse du NDVI concerne **{area} ha de surface candidate** "
+        f"({stats['candidate_count']} zones cartographiées). "
+        "Cette variation ne confirme pas une déforestation. Vérifiez les images et les observations de terrain."
+        + (f"\n\nFichiers produits : {files}." if files else "")
+    )
+
+
 class OpenRouterRuntime(BaseRuntime):
     """Runtime agentique utilisant OpenRouter avec le modèle choisi par l’utilisateur."""
 
@@ -416,6 +432,17 @@ class OpenRouterRuntime(BaseRuntime):
         step_sink: List[Dict[str, Any]],
         on_event: Optional[Callable[[GeoTraceEvent], None]] = None,
     ) -> Dict[str, Any]:
+        request = initial_messages[-1].get("content", "") if initial_messages else ""
+        if isinstance(request, list) and request:
+            request = request[-1].get("text", "")
+        years = sorted(set(re.findall(r"\b20[0-9]{2}\b", request))) if isinstance(request, str) else []
+        forest = "sentinel2_forest_change"
+        dedicated = (isinstance(request, str) and any(t.name == forest for t in tools)
+                     and re.search(r"type d['’]analyse\s*:\s*deforestation\b", request, re.I)
+                     and len(years) == 2
+                     and not re.search(r"pekua|chimbua|bibliograph|recherche documentaire|projet qgis|\bA[034]\b", request, re.I))
+        if dedicated:
+            tools = [t for t in tools if t.name == forest]
         tool_map = {t.name: t for t in tools}
         openai_tools = self._tools_to_openai_schema(tools) if tools else []
         messages = [dict(m) for m in initial_messages]
@@ -429,10 +456,15 @@ class OpenRouterRuntime(BaseRuntime):
             }
             if openai_tools:
                 payload["tools"] = openai_tools
+                if dedicated:
+                    payload["tool_choice"] = {"type": "function", "function": {"name": forest}}
 
             if on_event is not None:
                 on_event(GeoTraceEvent.status(f"Attente du modèle · tour {_ + 1}"))
-                turn = await _read_turn(client, payload, self.api_key, on_event, getattr(self, "billing", None))
+                def emit(event):
+                    if not dedicated or event.type.value != "text":
+                        on_event(event)
+                turn = await _read_turn(client, payload, self.api_key, emit, getattr(self, "billing", None))
                 if not turn["ok"]:
                     return turn
                 message = turn["message"]
@@ -463,6 +495,9 @@ class OpenRouterRuntime(BaseRuntime):
                     except json.JSONDecodeError:
                         parsed_args = {}
 
+                    if dedicated and t_name == forest and isinstance(parsed_args, dict):
+                        parsed_args.update(before_year=int(years[0]), after_year=int(years[1]))
+                        raw_args = json.dumps(parsed_args)
                     key = (t_name, json.dumps(parsed_args, sort_keys=True))
                     if key in failed_calls:
                         tool_res = {**failed_calls[key], "duplicate": True,
@@ -484,6 +519,15 @@ class OpenRouterRuntime(BaseRuntime):
                             ):
                                 return {"ok": True, "content": "", "paused": True}
 
+                    if dedicated:
+                        if t_name == forest and _tool_status(tool_res) == "success" and tool_res.get("forest_outputs"):
+                            summary = forest_summary(tool_res)
+                        else:
+                            summary = "La comparaison n’a pas abouti. Vérifiez la zone, les années et la disponibilité des images."
+                        if on_event:
+                            on_event(GeoTraceEvent.text(summary))
+                        return {"ok": True, "content": summary}
+
                     messages.append({
                         "role": "tool",
                         "tool_call_id": tc.get("id", t_name),
@@ -493,7 +537,7 @@ class OpenRouterRuntime(BaseRuntime):
                     on_event(GeoTraceEvent.status("OpenRouter · analyse des résultats des outils…", model=candidate_id))
                 continue
 
-            if not content:
+            if dedicated or not content:
                 return {"ok": False, "status_code": 502, "error": "Le modèle a répondu sans texte."}
 
             return {"ok": True, "content": content}

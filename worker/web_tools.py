@@ -14,6 +14,31 @@ class WebTools:
     def __init__(self, registry):
         self.drillhole_context = {}
         self.registry = registry
+        raster = registry.get_tool("carto_render_raster")
+        if raster and not getattr(raster.handler, "_web_renderer", False):
+            render = raster.handler
+
+            def render_web(*, geotiff_path, palette=None, mode="continuous", profile=None):
+                from base64 import b64encode
+                # SDK 0.5.1 declares profile but its renderer expects only palette and mode.
+                if profile in ("deforestation", "forest.deforestation", "forest.change"):
+                    palette = "geocongoai_forest"
+                elif profile not in (None, "mining.prospectivity"):
+                    raise ValueError("Profil cartographique non pris en charge.")
+                data = dict(render(geotiff_path=geotiff_path, palette=palette or "jet", mode=mode))
+                png = data.pop("png_bytes")
+                data["raster_overlay"] = {
+                    "name": "Rendu cartographique", "fileName": "carte.png",
+                    "contentBase64": b64encode(png).decode("ascii"), "sizeBytes": len(png),
+                    "bbox": data["bbox"], "legend": data["legend"],
+                }
+                return data
+
+            render_web._web_renderer = True
+            raster.handler = render_web
+            raster.parameters["properties"]["profile"] = {
+                "type": "string", "enum": ["mining.prospectivity", "forest.deforestation"]
+            }
         tool = registry.get_tool("chimbua_analyse_forages_3d")
         if tool:
             handler = tool.handler
