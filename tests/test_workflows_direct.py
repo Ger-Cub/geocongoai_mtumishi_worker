@@ -97,8 +97,8 @@ class DirectWorkflowTests(TestCase):
                 json={"prompt": "Analyse Kolwezi", "runtime": "antigravity", "model_name": "gemini-2.5-flash"},
             )
         self.assertEqual(resp.status_code, 200)
-        self.assertIn('"fallback": true', resp.text)
-        self.assertIn('"runtime_used": "native"', resp.text)
+        self.assertIn('"fallback": false', resp.text)
+        self.assertIn('"reason": "provider_unconfigured"', resp.text)
         self.assertIn('"status": "awaiting_input"', resp.text)
 
     def test_requires_auth_and_rejects_unqualified_studies_and_invalid_params(self):

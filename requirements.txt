@@ -1,5 +1,5 @@
-./vendor/geocongoai-0.5.0-py3-none-any.whl[agent,stac,spatial3d] ; platform_machine == "x86_64"
-./vendor/geocongoai-0.5.0-py3-none-any.whl[stac,spatial3d] ; platform_machine != "x86_64"
+./vendor/geocongoai-0.5.1-py3-none-any.whl[agent,stac,spatial3d] ; platform_machine == "x86_64"
+./vendor/geocongoai-0.5.1-py3-none-any.whl[stac,spatial3d] ; platform_machine != "x86_64"
 supabase>=2.6,<3
 fastapi>=0.110.0
 httpx>=0.27.0

@@ -167,7 +167,7 @@ class AgentIntegrationTests(unittest.IsolatedAsyncioTestCase):
         db.servers[0].update(user_id=ALICE, auth_mode="none", updated_at="v1")
         manager = SimpleNamespace()
         config = SimpleNamespace(supabase_url="https://supabase.test", supabase_service_role_key="key",
-            gemini_api_key="", qgis_rpc_port=1, openrouter_api_key="", default_model_name="test")
+            gemini_api_key="", qgis_rpc_port=1, openrouter_api_key="offline", default_model_name="test")
         agents = []
 
         class Agent:
