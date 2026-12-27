@@ -26,7 +26,9 @@ ENV = {"MCP_PILOT_ENABLED": "1", "MCP_PILOT_ALLOWED_USER_IDS": ALICE,
 
 def supabase_auth(token):
     if token == "bad":
-        raise ValueError("bad token")
+        error = ValueError("bad token")
+        error.code = "bad_jwt"
+        raise error
     identity = {"alice": ALICE, "bob": BOB}.get(token)
     return SimpleNamespace(user=SimpleNamespace(id=identity) if identity else None)
 

@@ -147,3 +147,6 @@ def register_gundua(agent, deliverables, archive=None, pending_questions=None, *
         "Utilise error, period et adjustment pour expliquer le blocage sans attribuer le contexte à un collage utilisateur. "
         "Corrige les paramètres techniques. Attends l’accord avant de changer les dates, la zone ou la méthode."
     ), parameters=tool.parameters, handler=run))
+    if web:
+        from worker.terrain import register_terrain
+        register_terrain(agent, run, deliverables, archive)

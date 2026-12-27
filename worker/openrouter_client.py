@@ -213,6 +213,8 @@ def _tool_status(result):
     if isinstance(result, dict):
         if result.get("error") or result.get("status") in ("error", "failed"):
             return "error"
+        if result.get("status") == "partial":
+            return "partial"
         if result.get("status") == "awaiting_user_response":
             return "awaiting_user_response"
     return "success"
@@ -441,8 +443,21 @@ class OpenRouterRuntime(BaseRuntime):
                      and re.search(r"type d['’]analyse\s*:\s*deforestation\b", request, re.I)
                      and len(years) == 2
                      and not re.search(r"pekua|chimbua|bibliograph|recherche documentaire|projet qgis|\bA[034]\b", request, re.I))
+        selected = forest
+        bounds = None
+        if isinstance(request, str) and re.search(r"\b(mnt|dem|relief|pentes?|ombrage)\b", request, re.I):
+            combined = re.search(r"greenfield|prospecti|potentiel minéral", request, re.I)
+            target = "gundua_prospection_relief" if combined else "gundua_relief"
+            match = re.findall(r"Zone sélectionnée\s*:\s*(\[[0-9.,\s-]+\])", request, re.I)
+            if len(match) == 1 and any(t.name == target for t in tools) and not dedicated:
+                try:
+                    bounds = json.loads(match[0])
+                except ValueError:
+                    pass
+                if bounds and (not combined or years) and not re.search(r"pekua|chimbua|bibliograph|inondation|glissement|linéament|déforestation", request, re.I):
+                    selected, dedicated = target, True
         if dedicated:
-            tools = [t for t in tools if t.name == forest]
+            tools = [t for t in tools if t.name == selected]
         tool_map = {t.name: t for t in tools}
         openai_tools = self._tools_to_openai_schema(tools) if tools else []
         messages = [dict(m) for m in initial_messages]
@@ -457,7 +472,7 @@ class OpenRouterRuntime(BaseRuntime):
             if openai_tools:
                 payload["tools"] = openai_tools
                 if dedicated:
-                    payload["tool_choice"] = {"type": "function", "function": {"name": forest}}
+                    payload["tool_choice"] = {"type": "function", "function": {"name": selected}}
 
             if on_event is not None:
                 on_event(GeoTraceEvent.status(f"Attente du modèle · tour {_ + 1}"))
@@ -495,6 +510,9 @@ class OpenRouterRuntime(BaseRuntime):
                     except json.JSONDecodeError:
                         parsed_args = {}
 
+                    if dedicated and selected != forest and t_name == selected:
+                        parsed_args = {"bbox": bounds, **({"datetime": parsed_args.get("datetime")} if selected == "gundua_prospection_relief" and isinstance(parsed_args, dict) else {})}
+                        raw_args = json.dumps(parsed_args)
                     if dedicated and t_name == forest and isinstance(parsed_args, dict):
                         parsed_args.update(before_year=int(years[0]), after_year=int(years[1]))
                         raw_args = json.dumps(parsed_args)
@@ -520,7 +538,10 @@ class OpenRouterRuntime(BaseRuntime):
                                 return {"ok": True, "content": "", "paused": True}
 
                     if dedicated:
-                        if t_name == forest and _tool_status(tool_res) == "success" and tool_res.get("forest_outputs"):
+                        if selected != forest and t_name == selected:
+                            from worker.terrain import summarize
+                            summary = summarize(tool_res)
+                        elif t_name == forest and _tool_status(tool_res) == "success" and tool_res.get("forest_outputs"):
                             summary = forest_summary(tool_res)
                         else:
                             summary = "La comparaison n’a pas abouti. Vérifiez la zone, les années et la disponibilité des images."
@@ -561,12 +582,30 @@ class OpenRouterRuntime(BaseRuntime):
         else:
             initial_messages = self._build_initial_messages(prompt, context, memory)
             async with httpx.AsyncClient(timeout=60.0) as client:
-                try:
-                    outcome = await self._run_candidate(
-                        client, model, initial_messages, tools, context, memory, steps, on_event=on_event,
-                    )
-                except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
-                    outcome = {"status_code": 502, "error": str(exc)}
+                emitted = False
+                def forward(event):
+                    nonlocal emitted
+                    if event.type.value != "status":
+                        emitted = True
+                    on_event(event)
+
+                for attempt in range(2):
+                    try:
+                        outcome = await self._run_candidate(
+                            client, model, initial_messages, tools, context, memory, steps,
+                            on_event=forward if on_event else None,
+                        )
+                    except httpx.TransportError:
+                        outcome = {"status_code": 503}
+                    except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+                        outcome = {"status_code": 502, "error": str(exc)}
+                        break
+                    if (attempt or model != "openrouter/free" or emitted or steps
+                            or outcome.get("ok") or outcome.get("status_code") not in (502, 503, 504)):
+                        break
+                    if on_event:
+                        on_event(GeoTraceEvent.status("Modèle gratuit indisponible. Nouvel essai gratuit…"))
+                    await asyncio.sleep(1)
 
             if outcome.get("ok"):
                 content = outcome["content"]

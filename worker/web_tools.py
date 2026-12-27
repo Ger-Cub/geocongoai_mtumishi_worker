@@ -14,6 +14,20 @@ class WebTools:
     def __init__(self, registry):
         self.drillhole_context = {}
         self.registry = registry
+        search = registry.get_tool("stac_search_scenes")
+        if search and getattr(search.handler, "_static_dem", False) is not True:
+            original_search = search.handler
+
+            def search_scenes(bbox, datetime=None, collection="sentinel-2-l2a", **kwargs):
+                if collection == "cop-dem-glo-30":
+                    datetime = None
+                elif not datetime:
+                    return {"status":"error","error":"Précisez la période satellite."}
+                return original_search(bbox=bbox, datetime=datetime, collection=collection, **kwargs)
+
+            search_scenes._static_dem = True
+            search.handler = search_scenes
+            search.parameters["required"] = [k for k in search.parameters.get("required", []) if k != "datetime"]
         raster = registry.get_tool("carto_render_raster")
         if raster and not getattr(raster.handler, "_web_renderer", False):
             render = raster.handler

@@ -556,13 +556,16 @@ def _verify_supabase_jwt(authorization: Optional[str], supabase_url: str, servic
         raise HTTPException(status_code=401, detail="Jeton Bearer invalide")
 
     try:
-        client = create_client(supabase_url, service_key)
+        client = create_client(supabase_url, os.getenv("SUPABASE_PUBLISHABLE_KEY") or service_key)
         user_resp = client.auth.get_user(token)
         user = getattr(user_resp, "user", None)
         if user and getattr(user, "id", None):
             return str(user.id)
-    except Exception:
-        logger.warning("Supabase JWT validation failed")
+    except Exception as exc:
+        code = getattr(exc, "code", None)
+        if code not in ("bad_jwt", "session_not_found", "session_expired", "user_not_found"):
+            logger.warning("Session verification unavailable (%s)", type(exc).__name__)
+            raise HTTPException(status_code=503, detail="Vérification de session indisponible") from exc
     raise HTTPException(status_code=401, detail="Session Supabase expirée ou invalide")
 
 
