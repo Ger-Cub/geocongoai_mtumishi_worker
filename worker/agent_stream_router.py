@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
+from pathlib import Path
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -14,7 +17,7 @@ from collections import OrderedDict
 from contextlib import aclosing
 from typing import Annotated, Any, AsyncIterator, Dict, List, Optional
 
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, Header, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from supabase import create_client
@@ -28,7 +31,17 @@ from worker.tool_recovery import SUMMARY_ONLY, data_question, gundua_failure
 from worker.laboratory import archiver, offload_inline_exports
 from worker.config import load_config
 from worker.forest_change import analyze_forest_change
-from worker.openrouter_client import OpenRouterRuntime, is_openrouter_model
+from worker.resume_cache import (
+    canonical_input_fingerprint,
+    check_resume_allowed,
+    effective_owner,
+    effective_project,
+    install_branch_wrappers,
+    mark_mission_cancelled,
+)
+from worker.gundua_tiled import analyze_forest_change_tiled, plan_tiled_grid
+from geocongoai.mtumishi.runtimes.openrouter import is_openrouter_model
+from worker.web_tools import web_tools, WebTools
 from worker.pekua import register_pekua_tools
 from worker.qgis_engine import register_qgis_engine_tools
 from worker.runtime import (
@@ -190,7 +203,7 @@ def _get_or_create_session(
     session_id: str,
     runtime_type: str,
     model_name: str,
-    api_key: str,
+    api_key: Optional[str],
     qgis_rpc_port: int,
     openrouter_api_key: Optional[str] = None,
     *,
@@ -204,35 +217,20 @@ def _get_or_create_session(
 
     runtime_kwargs: Dict[str, Any] = {"model_name": model_name}
     if expected_runtime == "antigravity":
-        runtime_kwargs.update(api_key=api_key, workspaces=[])
+        runtime_kwargs.update(api_key=api_key or "", workspaces=[])
 
-    # The published SDK does not provide an OpenRouter runtime constructor.
-    # Initialize its planner and registry with the native runtime first.
-    inst = Mtumishi(
-        client=tool_client,
-        runtime_type="native" if expected_runtime == "openrouter" else expected_runtime,
-        qgis_rpc_port=qgis_rpc_port,
-        runtime_kwargs=runtime_kwargs,
-    )
     if expected_runtime == "openrouter":
-        inst.runtime = OpenRouterRuntime(
-            model_name=model_name,
-            api_key=openrouter_api_key,
-            workspaces=[],
-        )
-        inst.runtime_type = "openrouter"
-        inst.planner.runtime = inst.runtime
+        runtime_kwargs.update(openrouter_api_key=openrouter_api_key, workspaces=[])
+    pilot = set(os.getenv("MTUMISHI_MULTI_AGENT_USERS", "").split(","))
+    enabled = bool(user_id and user_id in pilot and expected_runtime == "antigravity"
+                   and os.getenv("MTUMISHI_MULTI_AGENT") == "1")
+    inst = Mtumishi(client=tool_client, runtime_type=expected_runtime,
+                    qgis_rpc_port=qgis_rpc_port, runtime_kwargs=runtime_kwargs,
+                    multi_agent=enabled)
+    web_tools(inst)
     if previous_memory is not None:
         for msg in previous_memory.messages:
             inst.memory.add_message(msg["role"], msg["content"])
-    # Strip desktop-only QGIS / dev tools for Web sessions
-    if hasattr(inst, "registry") and hasattr(inst.registry, "_tools"):
-        inst.registry._tools = {
-            name: tool
-            for name, tool in inst.registry._tools.items()
-            if not name.startswith(("qgis_", "dev_"))
-        }
-
     return inst
 
 
@@ -257,6 +255,7 @@ def _register_web_tools(
     pending_questions: List[Dict[str, Any]],
     pending_deliverables: List[Dict[str, Any]],
     archive=None,
+    execution_context: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Register web-compatible GeoTools (area, Sentinel-2, human-in-the-loop) on the agent."""
     register_gundua(mtumishi, pending_deliverables, archive, pending_questions)
@@ -279,7 +278,25 @@ def _register_web_tools(
 
         def _forest_change(before_year: int, after_year: int) -> Dict[str, Any]:
             try:
-                stats, layers = analyze_forest_change(geometry, before_year, after_year)
+                try:
+                    stats, layers = analyze_forest_change(geometry, before_year, after_year)
+                except ValueError as exc:
+                    if "256 × 256" in str(exc):
+                        exec_ctx = execution_context or {}
+                        server_limit = int(exec_ctx.get("budget_units") or 4)
+                        stats, layers = analyze_forest_change_tiled(
+                            geometry,
+                            before_year,
+                            after_year,
+                            budget_units=server_limit,
+                            checkpoint_path=exec_ctx.get("checkpoint_path"),
+                            owner_id=exec_ctx.get("owner_id"),
+                            project_id=exec_ctx.get("project_id"),
+                            mission_id=exec_ctx.get("mission_id"),
+                            on_progress=exec_ctx.get("on_progress"),
+                        )
+                    else:
+                        raise
                 offload_inline_exports(archive, layers, stats, "deforestation")
                 pending_deliverables.extend(layers)
                 return stats
@@ -555,7 +572,8 @@ def agent_health() -> Dict[str, Any]:
 @router.post("/stream")
 async def stream_agent(
     req: AgentStreamRequest,
-    authorization: Optional[str] = Header(default=None),
+    request: Request,
+    authorization: Annotated[Optional[str], Header()] = None,
     x_geocongo_api_key: Annotated[Optional[str], Header()] = None,
 ) -> StreamingResponse:
     """Stream Mtumishi thoughts, tool calls, map layers, artifacts, questions, and text via SSE."""
@@ -575,18 +593,59 @@ async def stream_agent(
     session_id = req.session_id or str(uuid.uuid4())
     context_dict = req.context or {}
     geometry = context_dict.get("geometry") if isinstance(context_dict, dict) else None
-    from geocongoai.mtumishi.runtimes.native import _detect_conversational_intent
+    from worker.web_tools import is_greeting
     simple = not any(context_dict.get(k) for k in ("attachment", "user_question", "gundua_study"))
-    runtime_type = "native" if simple and _detect_conversational_intent(prompt) else "antigravity"
+    runtime_type = "native" if simple and is_greeting(prompt) else "antigravity"
     model_name = req.model_name or config.default_model_name
 
     async def event_generator() -> AsyncIterator[str]:
+        run_id = str(uuid.uuid4())
+        resume_mid = context_dict.get("resume_mission_id") if isinstance(context_dict, dict) else None
+        mission_id = str(resume_mid) if isinstance(resume_mid, str) and resume_mid else run_id
+        outcome = None
+        drillhole_summary = None
+        interrupted = False
+        mtumishi = None
+
+        def stream_frame(kind, data):
+            return _sse_event(
+                kind,
+                {**data, "run_id": run_id, "mission_id": mission_id}
+                if isinstance(data, dict) and kind not in ("layer", "artifact")
+                else data,
+            )
+
         t0 = time.time()
-        yield _sse_event("status", {
+        yield stream_frame("status", {
             "session_id": session_id,
             "runtime": runtime_type,
             "message": "Connexion à Mtumishi AI...",
         })
+
+        # Check selective resume compatibility before executing any tool
+        owner_scope = effective_owner(user_id, session_id)
+        project_scope = effective_project(context_dict if isinstance(context_dict, dict) else None)
+        mission_fp = canonical_input_fingerprint(prompt, context_dict if isinstance(context_dict, dict) else {})
+        if isinstance(resume_mid, str) and resume_mid:
+            err_msg = check_resume_allowed(owner_scope, project_scope, resume_mid, mission_fp)
+            if err_msg:
+                yield stream_frame("error", {"message": err_msg})
+                yield stream_frame("done", {"session_id": session_id, "status": "failed", "runtime_used": None, "used_model": None, "fallback": False})
+                return
+
+        if (not geometry and not context_dict.get("user_question")
+                and any(term in prompt.casefold() for term in (
+                    "perte forestière", "déforestation", "couvert forestier",
+                    "évolution du couvert", "surface forestière", "changement forestier",
+                ))
+                and any(term in prompt.casefold() for term in (
+                    "calcule", "analyse", "mesure", "hectares", "évolution", "rayon", "autour de",
+                ))
+                and not any(term in prompt.casefold() for term in ("document", "article", "bibliographie"))):
+            yield stream_frame("text", {"content": "Pour mesurer l’évolution ou les pertes du couvert forestier, fournissez un polygone GeoJSON ou dessinez la zone dans la carte, puis précisez les deux années à comparer."})
+            yield stream_frame("done", {"session_id": session_id, "status": "awaiting_input",
+                                        "runtime_used": None, "used_model": None, "fallback": False})
+            return
 
         # Full agentic streaming path
         pending_questions: List[Dict[str, Any]] = []
@@ -594,6 +653,7 @@ async def stream_agent(
 
         execution_prompt = prompt
         completed_tools = set()
+        auth_required_tools: List[str] = []
         unresolved = {}
         confirmation_running = False
         answer = []
@@ -604,7 +664,34 @@ async def stream_agent(
         attempts: List[Dict[str, Any]] = []
         runtime_used = runtime_type
         try:
-            archive = archiver(config, user_id, str(uuid.uuid4()))
+            archive = archiver(config, user_id, run_id)
+            mcp_manager = getattr(getattr(request, "app", None), "state", None)
+            mcp_manager = getattr(mcp_manager, "mcp_manager", None)
+            mcp_client = None
+            mcp_servers = []
+            mcp_loop = asyncio.get_running_loop()
+            from worker import mcp_approval
+            if user_id and mcp_manager is not None and mcp_approval.enabled():
+                try:
+                    from worker.mcp_pilot_authorization import require_pilot_user
+                    from worker.mcp_router import _client as mcp_database_client
+
+                    require_pilot_user(user_id)
+                    mcp_client = mcp_database_client()
+                    response = await asyncio.to_thread(
+                        lambda: mcp_client.table("mcp_servers")
+                        .select("*")
+                        .eq("user_id", user_id)
+                        .eq("scope", "personal")
+                        .eq("is_enabled", True)
+                        .execute()
+                    )
+                    mcp_servers = response.data or []
+                except HTTPException:
+                    # MCP is optional; a denied pilot must not break ordinary chat.
+                    mcp_client = None
+                except Exception:
+                    logger.warning("Unable to load personal MCP tools for agent user=%s", user_id)
 
             def create_agent(selected_model):
                 agent = _get_or_create_session(
@@ -613,16 +700,75 @@ async def stream_agent(
                     selected_model,
                     config.gemini_api_key,
                     config.qgis_rpc_port,
-                    openrouter_api_key=config.openrouter_api_key,
+                    openrouter_api_key=getattr(config, "openrouter_api_key", None),
                     user_id=user_id,
                     tool_client=tool_client,
                 )
+                if isinstance(agent.registry, WebTools):
+                    agent.registry.set_drillhole_context(context_dict.get("metadata"))
                 restore_history(agent, context_dict)
-                _register_web_tools(agent, geometry, pending_questions, pending_deliverables, archive)
-                if context_dict.get("source") == "chat":
-                    agent.registry._tools.pop("zoom_to_place", None)
+                mission_id_val = str(resume_mid or run_id)
+                cp_dir = Path(tempfile.gettempdir()) / "mtumishi_tile_checkpoints"
+                cp_dir.mkdir(parents=True, exist_ok=True)
+                cp_digest = hashlib.sha256(f"{owner_scope}:{project_scope}:{mission_id_val}".encode("utf-8")).hexdigest()[:24]
+                cp_path = str(cp_dir / f"{cp_digest}.json")
+
+                def _tile_progress(ev: Dict[str, Any]) -> None:
+                    logger.info("Tiled progress mission=%s tile=%s (%s/%s)", mission_id_val, ev.get("tile_id"), ev.get("completed"), ev.get("total"))
+
+                _register_web_tools(
+                    agent,
+                    geometry,
+                    pending_questions,
+                    pending_deliverables,
+                    archive,
+                    execution_context={
+                        "owner_id": owner_scope,
+                        "project_id": project_scope,
+                        "mission_id": mission_id_val,
+                        "budget_units": int(getattr(config, "default_reserved_units", 12)),
+                        "checkpoint_path": cp_path,
+                        "on_progress": _tile_progress,
+                    },
+                )
+                if user_id and mcp_manager is not None and mcp_client is not None and mcp_servers:
+                    from worker.mcp_agent_tools import register_mcp_tools
+                    from worker.mcp_router import _oauth_persist
+
+                    try:
+                        count = register_mcp_tools(
+                            agent,
+                            mcp_servers,
+                            manager=mcp_manager,
+                            user_id=user_id,
+                            loop=mcp_loop,
+                            database=mcp_client,
+                            pending_questions=pending_questions,
+                            session_id=session_id,
+                            oauth_persist_factory=lambda server_id: _oauth_persist(
+                                mcp_client, user_id, server_id
+                            ),
+                        )
+                    except HTTPException:
+                        count = 0
+                    if count:
+                        logger.info("Registered %d personal MCP tools for agent user=%s", count, user_id)
+                if isinstance(agent.registry, WebTools):
+                    agent.registry.scope_analysis(prompt)
+                if context_dict.get("source") == "chat" and isinstance(agent.registry, WebTools):
+                    agent.registry.names.discard("zoom_to_place")
                 if context_dict.get("user_question") and prompt == SUMMARY_ONLY:
-                    agent.registry._tools.clear()
+                    agent.registry.names.clear()
+                install_branch_wrappers(
+                    agent,
+                    owner_scope=owner_scope,
+                    project_scope=project_scope,
+                    mission_id=str(resume_mid or run_id),
+                    mission_fp=mission_fp,
+                    prompt=prompt,
+                    context_dict=context_dict if isinstance(context_dict, dict) else {},
+                    resume_mid=resume_mid if isinstance(resume_mid, str) else None,
+                )
                 return agent
 
             mtumishi = create_agent(model_name)
@@ -658,15 +804,24 @@ async def stream_agent(
                         yield event
 
             async def relay_event(ev):
-                nonlocal emitted_text, used_model, fallback_used, attempts, zoom_result_sent, confirmation_running
+                nonlocal drillhole_summary, outcome, runtime_used, emitted_text, used_model, fallback_used, attempts, zoom_result_sent, confirmation_running
                 ev_type = ev.type.value if hasattr(ev.type, "value") else str(ev.type)
                 meta = ev.metadata or {}
+                correlation = {"call_id": meta.get("call_id"), "sdk_run_id": meta.get("run_id")}
+                if ev_type == "status" and meta.get("status"):
+                    if meta["status"] not in ("success", "completed") or not outcome:
+                        outcome = meta["status"]
+                if ev_type == "status" and "[Moteur Natif]" in str(ev.content):
+                    fallback_used |= runtime_used != "native"
+                    runtime_used = "native"
+                    used_model = "native"
                 if meta.get("used_model"):
                     used_model = str(meta["used_model"])
                 if meta.get("fallback"):
                     fallback_used = True
                 if isinstance(meta.get("attempts"), list):
-                    attempts = meta["attempts"]
+                    attempts = [{k: attempt[k] for k in ("model", "status") if k in attempt}
+                                for attempt in meta["attempts"] if isinstance(attempt, dict)]
 
                 if ev_type == "thought" and ev.content:
                     return
@@ -675,7 +830,13 @@ async def stream_agent(
                     if tool_name == "ask_user_confirmation":
                         confirmation_running = True
                     if not tool_name.startswith("dev_"):
-                        yield _sse_event("tool_call", {"tool": tool_name, "args": meta.get("args") or {}})
+                        tool_args = meta.get("args") or {}
+                        if tool_name.startswith("chimbua_") and isinstance(tool_args, dict):
+                            tool_args = {k: len(v) if k in ("collars", "assays") and isinstance(v, list) else v
+                                         for k, v in tool_args.items()}
+                        if tool_name.startswith("mcp_"):
+                            tool_args = {}
+                        yield stream_frame("tool_call", {**correlation, "tool": tool_name, "args": tool_args})
                 elif ev_type == "tool_result":
                     tool_name = str(meta.get("tool") or "tool")
                     if tool_name.startswith("dev_"):
@@ -687,12 +848,32 @@ async def stream_agent(
                     status = "error" if err else (meta.get("status") or "success")
                     if isinstance(res, dict) and res.get("status") == "awaiting_user_response":
                         status = "awaiting_user_response"
+                    if isinstance(res, dict) and res.get("status") in ("auth_required", "awaiting_input", "partial"):
+                        status = res["status"]
+                    if status == "auth_required":
+                        if tool_name and tool_name not in auth_required_tools:
+                            auth_required_tools.append(tool_name)
+                        outcome = "auth_required"
+                    elif status in ("awaiting_input", "partial"):
+                        outcome = status
+                    if tool_name == "chimbua_analyse_forages_3d" and status == "success" and isinstance(res, dict):
+                        summary = res.get("clustering_summary") or {}
+                        if "cluster_count" in summary:
+                            drillhole_summary = (
+                                f"Chimbua a traité {res.get('total_intervals')} intervalles. "
+                                f"Nombre de groupes DBSCAN en 3D obtenus avec ces paramètres : {summary['cluster_count']}. "
+                                f"Système de coordonnées : {summary.get('crs', 'non précisé')}."
+                            )
                     diagnostic = None
                     if tool_name == "gundua_analyse_deterministe" and err:
                         diagnostic = gundua_failure(err, res.get("period") if isinstance(res, dict) else None)
                         if diagnostic:
                             res = diagnostic
-                    yield _sse_event("tool_result", {"tool": tool_name, "status": status, "result": res, "error": err})
+                    if tool_name.startswith("mcp_"):
+                        from worker.mcp_agent_tools import _sanitize_mcp_output
+                        res = _sanitize_mcp_output(res)
+                        err = _sanitize_mcp_output(err) if err else None
+                    yield stream_frame("tool_result", {**correlation, "tool": tool_name, "status": status, "result": res, "error": err})
                     if status in ("error", "failed") and not pending_questions:
                         recovery = data_question(diagnostic) if diagnostic else _recovery_question(tool_name, err or "")
                         if tool_name == "gundua_analyse_deterministe" and "stac_calc_indices" in completed_tools:
@@ -718,41 +899,55 @@ async def stream_agent(
                         streamed_deliverables.extend(deliverables)
                         layers, artifacts = _split_layers_and_artifacts(deliverables)
                         for layer in layers:
-                            yield _sse_event("layer", layer)
+                            yield stream_frame("layer", layer)
                         for artifact in artifacts:
-                            yield _sse_event("artifact", artifact)
+                            yield stream_frame("artifact", artifact)
                 elif ev_type == "text" and ev.content and not pending_questions:
-                    answer.append(ev.content)
+                    content = ev.content
+                    if drillhole_summary and runtime_used == "native" and "Analyse des données de forage lancée." in content:
+                        content = content.replace("Analyse des données de forage lancée.", drillhole_summary)
+                    answer.append(content)
                     emitted_text = True
-                    yield _sse_event("text", {"content": ev.content})
+                    yield stream_frame("text", {"content": content})
                 elif ev_type == "status" and ev.content:
                     status_payload: Dict[str, Any] = {"message": ev.content}
-                    for key in ("model", "used_model", "requested_model", "fallback", "attempts"):
+                    for key in ("status", "model", "used_model", "requested_model", "fallback", "attempts"):
                         if key in meta:
                             status_payload[key] = meta[key]
-                    yield _sse_event("status", status_payload)
+                    if "attempts" in status_payload:
+                        status_payload["attempts"] = attempts
+                    if meta.get("status") == "success" and (unresolved or outcome not in ("success", "completed")):
+                        return
+                    if meta.get("used_model") == "native" and meta.get("fallback"):
+                        status_payload["message"] = "Passage au moteur natif."
+                    yield stream_frame("status", status_payload)
                 elif ev_type == "error" and ev.content:
-                    yield _sse_event("error", {"message": ev.content})
+                    if "Bascule vers le runtime natif" in ev.content:
+                        yield stream_frame("status", {"message": "Passage au moteur natif."})
+                    else:
+                        yield stream_frame("error", {"message": "Le moteur a interrompu la réponse."})
 
             interrupted = False
             try:
                 async with aclosing(_with_heartbeats(run_models())) as events:
                     async for ev in events:
                         if ev is None:
-                            yield _sse_event("heartbeat", {})
+                            yield stream_frame("heartbeat", {})
                             continue
-                        if ev.type.value == "error":
+                        if ev.type.value == "error" and "Bascule vers le runtime natif" not in str(ev.content):
                             interrupted = True
                         async for frame in relay_event(ev):
                             yield frame
                         if pending_questions and ev.type.value == "tool_result":
                             break
             except TimeoutError:
+                interrupted = True
                 logger.warning("Mtumishi SSE execution timed out session=%s model=%s", session_id, used_model)
-                yield _sse_event("error", {"message": "Le délai d’exécution de Mtumishi est dépassé."})
+                yield stream_frame("error", {"message": "Le délai d’exécution de Mtumishi est dépassé."})
             except Exception:
+                interrupted = True
                 logger.exception("Error during Mtumishi execution session=%s", session_id)
-                yield _sse_event("error", {"message": "L’exécution de Mtumishi a été interrompue."})
+                yield stream_frame("error", {"message": "L’exécution de Mtumishi a été interrompue."})
 
             else:
                 if unresolved and not answer and not pending_questions and not interrupted:
@@ -763,9 +958,9 @@ async def stream_agent(
             references = getattr(mtumishi, "answer_references", None)
             if pending_questions:
                 if confirmation_running:
-                    yield _sse_event("tool_result", {"tool": "ask_user_confirmation",
+                    yield stream_frame("tool_result", {"tool": "ask_user_confirmation",
                         "status": "awaiting_user_response", "result": pending_questions[0]})
-                yield _sse_event("question", pending_questions[0])
+                yield stream_frame("question", pending_questions[0])
 
             # Recover outputs from this request if the SDK omitted tool result events.
             recovered_deliverables = list(pending_deliverables)
@@ -779,23 +974,39 @@ async def stream_agent(
                 if tool_name == "zoom_to_place" and isinstance(result, dict) and result.get("status") == "success":
                     recovered_zoom = result
             if recovered_zoom is not None and not zoom_result_sent:
-                yield _sse_event("tool_result", {"tool": "zoom_to_place", "status": "success", "result": recovered_zoom})
+                yield stream_frame("tool_result", {"tool": "zoom_to_place", "status": "success", "result": recovered_zoom})
             layers, artifacts = _split_layers_and_artifacts(
                 [item for item in recovered_deliverables if item not in streamed_deliverables]
             )
             for layer in layers:
-                yield _sse_event("layer", layer)
+                yield stream_frame("layer", layer)
             for artifact in artifacts:
-                yield _sse_event("artifact", artifact)
+                yield stream_frame("artifact", artifact)
         except asyncio.CancelledError:
             logger.info("Client disconnected from SSE stream session=%s", session_id)
             return
         except Exception as exc:
+            interrupted = True
             logger.exception("Error during Mtumishi SSE stream session=%s", session_id)
             if not emitted_text:
-                yield _sse_event("error", {"message": "Interruption de la réponse de Mtumishi."})
+                yield stream_frame("error", {"message": "Interruption de la réponse de Mtumishi."})
 
-        yield _sse_event("done", {
+        if interrupted:
+            outcome = "failed"
+        elif pending_questions:
+            outcome = "awaiting_input"
+        elif completed_tools and (auth_required_tools or unresolved):
+            outcome = "partial"
+        elif unresolved:
+            outcome = "failed"
+        elif not completed_tools and any(
+            marker in "".join(answer) for marker in ("Je n'ai pas compris de demande géoscientifique", "n'ai pas compris")
+        ):
+            outcome = "awaiting_input"
+        pending_deps = [*auth_required_tools, *[t for t in unresolved if t not in auth_required_tools]]
+        done_payload = {
+            "status": outcome or ("success" if emitted_text or completed_tools else "failed"),
+            "multi_agent_enabled": bool(getattr(mtumishi, "multi_agent_enabled", False)),
             "session_id": session_id,
             **(references.finish("".join(answer)) if references else {}),
             "runtime_used": runtime_used,
@@ -804,7 +1015,11 @@ async def stream_agent(
             "fallback": fallback_used,
             "attempts": attempts,
             "execution_ms": round((time.time() - t0) * 1000, 2),
-        })
+        }
+        if pending_deps:
+            done_payload["pending_dependencies"] = pending_deps
+            done_payload["auth_required"] = bool(auth_required_tools)
+        yield stream_frame("done", done_payload)
 
     return StreamingResponse(
         event_generator(),
@@ -815,3 +1030,28 @@ async def stream_agent(
             "X-Accel-Buffering": "no",
         },
     )
+
+
+class CancelMissionRequest(BaseModel):
+    session_id: Optional[str] = None
+    project_id: Optional[str] = None
+
+
+@router.post("/missions/{mission_id}/cancel")
+async def cancel_mission(
+    mission_id: str,
+    req: Optional[CancelMissionRequest] = None,
+    authorization: Annotated[Optional[str], Header()] = None,
+) -> Dict[str, Any]:
+    """Durably mark a mission as cancelled so subsequent resume attempts are rejected."""
+    config = load_config()
+    user_id = await asyncio.to_thread(
+        _verify_supabase_jwt, authorization, config.supabase_url, config.supabase_service_role_key
+    )
+    session_id = (req.session_id if req else None) or ""
+    if not user_id and not session_id:
+        raise HTTPException(401, detail="Session ou authentification requise pour annuler une mission.")
+    owner_scope = effective_owner(user_id, session_id)
+    project_scope = (req.project_id if req else None) or "default"
+    mark_mission_cancelled(owner_scope, project_scope, mission_id)
+    return {"status": "cancelled", "mission_id": mission_id}

@@ -116,7 +116,7 @@ def main() -> None:
 
         def _heartbeat_worker() -> None:
             while not heartbeat_stop.wait(timeout=15):
-                store.heartbeat(run.id, lease_seconds=180)
+                store.heartbeat(run.id, lease_seconds=180, lease_token=run.lease_token)
 
         hb_thread = threading.Thread(target=_heartbeat_worker, daemon=True)
         hb_thread.start()

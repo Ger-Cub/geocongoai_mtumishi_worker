@@ -17,13 +17,9 @@ from worker.gundua import register_gundua
 from worker.laboratory import archiver, offload_inline_exports
 from geocongoai.mtumishi.events import GeoTraceEvent
 from geocongoai.mtumishi.planner import MtumishiResult
-try:
-    from geocongoai.mtumishi.runtimes.native import _detect_conversational_intent
-except ImportError:
-    # This SDK helper is private. Its absence must not stop the worker.
-    _detect_conversational_intent = lambda _prompt: False
-
+from worker.web_tools import is_greeting, WebTools
 from worker.forest_change import analyze_forest_change
+from worker.gundua_tiled import analyze_forest_change_tiled
 from worker.study_report import build_study_report
 from worker.models import LeasedRun, WorkerConfig
 from worker.pekua import register_pekua_tools
@@ -83,8 +79,14 @@ def restore_history(agent, context):
 
 def estimate_final_units(run: LeasedRun, result: Dict[str, Any]) -> int:
     """Basic billing fallback until token-based pricing is exposed by the runtime."""
-    del result
-    return max(1, run.units_reserved)
+    context = run.context_json or {}
+    if (is_greeting(run.prompt or "")
+            and result.get("status") == "completed"
+            and (result.get("metadata") or {}).get("requested_runtime") == "native"
+            and not any(context.get(k) for k in ("gundua_study", "report_pdf", "gundua_mode"))
+            and not any(result.get(k) for k in ("steps", "deliverables", "geojson", "raster_overlay", "qgis_scripts"))):
+        return 0
+    return run.units_reserved
 
 
 def collect_execution_steps(result_steps, memory_steps, event_steps, is_web):
@@ -158,7 +160,21 @@ def execute_run(
         if not isinstance(geometry, dict):
             return {"status": "error", "error": "Dessinez un polygone sur la carte avant de lancer l’étude."}
         try:
-            stats, layers = analyze_forest_change(geometry, before_year, after_year)
+            try:
+                stats, layers = analyze_forest_change(geometry, before_year, after_year)
+            except ValueError as exc:
+                if "256 × 256" in str(exc):
+                    stats, layers = analyze_forest_change_tiled(
+                        geometry,
+                        before_year,
+                        after_year,
+                        budget_units=run.units_reserved,
+                        owner_id=run.user_id,
+                        project_id=str(context.get("project_id") or "default"),
+                        mission_id=run.id,
+                    )
+                else:
+                    raise
         except ValueError as exc:
             return {"status": "error", "error": str(exc)[:500]}
         except Exception:
@@ -171,7 +187,7 @@ def execute_run(
     prompt_str = run.prompt or ""
     is_conversational = False
     try:
-        is_conversational = bool(_detect_conversational_intent(prompt_str))
+        is_conversational = bool(is_greeting(prompt_str))
     except Exception:
         pass
 
@@ -185,22 +201,17 @@ def execute_run(
             model_name = config.default_model_name
         runtime_kwargs = {"model_name": model_name}
         if runtime_type != "native":
-            runtime_kwargs.update(api_key=config.gemini_api_key, workspaces=[])
+            runtime_kwargs.update(api_key=config.gemini_api_key, openrouter_api_key=getattr(config, "openrouter_api_key", None), workspaces=[])
         mtumishi = Mtumishi(
             runtime_type=runtime_type,
             qgis_rpc_port=config.qgis_rpc_port,
             runtime_kwargs=runtime_kwargs,
         )
         register_pekua_tools(mtumishi)
-        register_gundua(mtumishi, generated_deliverables, archive)
-
-    # The hosted worker has no access to a desktop project, regardless of client metadata.
-    if hasattr(mtumishi, "registry") and hasattr(mtumishi.registry, "_tools"):
-        web_forbidden_prefixes = ("qgis_", "dev_")
-        mtumishi.registry._tools = {
-            name: tool for name, tool in mtumishi.registry._tools.items()
-            if not any(name.startswith(p) for p in web_forbidden_prefixes)
-        }
+        register_gundua(mtumishi, generated_deliverables, archive, web=is_web)
+        if isinstance(getattr(mtumishi, "registry", None), WebTools):
+            mtumishi.registry.scope_analysis(prompt_str)
+            mtumishi.registry.set_drillhole_context(context.get("metadata"))
 
     context_override = build_context(run.context_json)
     if mtumishi is not None and is_web and not is_conversational:

@@ -1,7 +1,6 @@
 """Bounded diagnostics for tool observations and interactive recovery."""
 from datetime import date, timedelta
 
-from geocongoai.gundua_engine.analysis import _default_datetime_range
 
 NO_SCENE = "Aucune acquisition Sentinel-2 sous 20 % de nuages"
 SUMMARY_ONLY = "Résumez les résultats disponibles sans relancer le traitement."
@@ -34,7 +33,8 @@ def gundua_failure(message, period=None):
 def analyze_with_diagnostics(analyze, analysis_type, bbox, period, months, root):
     # Resolve relative dates once, including when a provider omits datetime.
     if analysis_type != "lineaments" and not period:
-        period = _default_datetime_range(months)
+        today = date.today()
+        period = f"{today - timedelta(days=30 * months)}/{today}"
     try:
         return analyze(analysis_type, bbox, period, months, output_dir=root)
     except ValueError as exc:

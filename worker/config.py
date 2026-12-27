@@ -39,7 +39,7 @@ def load_config() -> WorkerConfig:
     return WorkerConfig(
         supabase_url=_require_env("SUPABASE_URL"),
         supabase_service_role_key=_require_env("SUPABASE_SERVICE_ROLE_KEY"),
-        gemini_api_key=_require_env("GEMINI_API_KEY"),
+        gemini_api_key=os.getenv("GEMINI_API_KEY") or None,
         worker_id=worker_id,
         poll_seconds=float(os.getenv("MTUMISHI_POLL_SECONDS", "2")),
         lease_seconds=int(os.getenv("MTUMISHI_LEASE_SECONDS", "300")),

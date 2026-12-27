@@ -8,6 +8,7 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends python3-qgis \
     && rm -rf /var/lib/apt/lists/*
 
+COPY vendor/geocongoai-0.5.0-py3-none-any.whl ./vendor/
 COPY requirements.txt .
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r requirements.txt

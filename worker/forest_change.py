@@ -182,9 +182,28 @@ def analyze_forest_change(geometry, before_year, after_year):
         return {"kind": kind, "analysisType": "deforestation", "name": name, "fileName": filename, "sizeBytes": len(data),
                 "contentBase64": b64encode(data).decode("ascii")}
 
-    stats = {"before_year": before_year, "after_year": after_year, "scenes_before": scenes_before,
-             "scenes_after": scenes_after, "coverage_percent": round(100 * float(valid.sum() / region.sum()), 1),
-             "candidate_ha": round(float(candidates.sum()) * .04, 2), "candidate_count": len(features)}
+    grid_pixels = int(width * height)
+    region_pixels = int(region.sum())
+    valid_pixels = int(valid.sum())
+    excluded_pixels = int(region_pixels - valid_pixels)
+    pixel_ha = 0.04
+    candidate_area_ha = round(float(candidates.sum()) * pixel_ha, 2)
+    stats = {
+        "before_year": before_year,
+        "after_year": after_year,
+        "scenes_before": scenes_before,
+        "scenes_after": scenes_after,
+        "grid_pixels": grid_pixels,
+        "region_pixels": region_pixels,
+        "valid_pixels": valid_pixels,
+        "excluded_pixels": excluded_pixels,
+        "coverage_percent": round(100 * float(valid_pixels / region_pixels), 1),
+        "region_area_ha": round(region_pixels * pixel_ha, 2),
+        "valid_area_ha": round(valid_pixels * pixel_ha, 2),
+        "candidate_area_ha": candidate_area_ha,
+        "candidate_ha": candidate_area_ha,
+        "candidate_count": len(features),
+    }
     series = {"title": "NDVI médian des pixels comparables", "points": [
         {"x": str(before_year), "y": round(float(np.median(before[0][valid])), 4)},
         {"x": str(after_year), "y": round(float(np.median(after[0][valid])), 4)},

@@ -11,12 +11,23 @@ def register_pekua_tools(agent, *, allow_formation: bool = False) -> None:
     client = agent.client
     refs = agent.answer_references = References()
 
+    def login_required(**_kwargs):
+        return {"status": "auth_required", "errors": ["Connectez-vous pour utiliser Pekua."]}
+
+    if client is None:
+        for name in ("pekua_search_researchers", "pekua_check_regulatory_compliance"):
+            tool = agent.registry.get_tool(name)
+            if tool is not None:
+                tool.handler = login_required
+
     def authenticated_client():
         if client is None:
             raise ValueError("Connectez-vous pour utiliser les outils Pekua.")
         return client
 
     def ask_rag(query: str, language: str = "fr") -> dict:
+        if client is None:
+            return login_required()
         result = authenticated_client().ask_rag(query=query, language=language)
         return {"answer": result.answer, "sources": refs.register([source.to_dict() for source in result.sources], "pekua_ask_rag")}
 
@@ -27,6 +38,8 @@ def register_pekua_tools(agent, *, allow_formation: bool = False) -> None:
         category: Optional[str] = None,
         limit: int = 20,
     ) -> dict:
+        if client is None:
+            return login_required()
         result = authenticated_client().search_documents(
             query=query, domain=domain, province=province, category=category, limit=limit,
         )
@@ -34,6 +47,8 @@ def register_pekua_tools(agent, *, allow_formation: bool = False) -> None:
                 "filters": result.applied_filters}
 
     def search_catalog(query: str, type: str = "all", province: Optional[str] = None) -> dict:
+        if client is None:
+            return login_required()
         result = authenticated_client().search_geological(query=query, type=type, province=province)
         return {"total": result.total_found, "results": refs.register([item.raw_data for item in result.results], "pekua_search_catalog")}
 
@@ -74,6 +89,8 @@ def register_pekua_tools(agent, *, allow_formation: bool = False) -> None:
         duree_jours: int = 7, minutes_par_jour: int = 60, date_debut: Optional[str] = None,
         competences: str = "", secteur: str = "", motivation: str = "",
     ) -> dict:
+        if client is None:
+            return login_required()
         payload = {
             "sujet": sujet, "contexte": contexte, "objectif": objectif, "niveau": niveau,
             "duree_jours": duree_jours, "minutes_par_jour": minutes_par_jour,

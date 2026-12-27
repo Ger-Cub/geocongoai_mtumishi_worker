@@ -9,7 +9,7 @@ class WorkerConfig:
 
     supabase_url: str
     supabase_service_role_key: str
-    gemini_api_key: str
+    gemini_api_key: Optional[str]
     worker_id: str
     poll_seconds: float
     lease_seconds: int
@@ -34,3 +34,4 @@ class LeasedRun:
     model_name: Optional[str]
     units_reserved: int
     api_key_id: Optional[str] = None
+    lease_token: Optional[str] = None

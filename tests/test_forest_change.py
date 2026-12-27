@@ -45,6 +45,16 @@ class ForestChangeTests(TestCase):
             with patch("pystac_client.Client.open", return_value=SimpleNamespace(search=search)):
                 stats, (png, tiff, vectors) = analyze_forest_change(polygon, 2023, 2025)
         self.assertGreater(stats["candidate_ha"], 100)
+        self.assertEqual(stats["candidate_area_ha"], stats["candidate_ha"])
+        self.assertEqual(stats["valid_pixels"] + stats["excluded_pixels"], stats["region_pixels"])
+        self.assertLessEqual(stats["region_pixels"], stats["grid_pixels"])
+        self.assertAlmostEqual(
+            stats["coverage_percent"],
+            round(100 * stats["valid_pixels"] / stats["region_pixels"], 1),
+            places=1,
+        )
+        self.assertAlmostEqual(stats["region_area_ha"], round(stats["region_pixels"] * 0.04, 2), places=2)
+        self.assertAlmostEqual(stats["valid_area_ha"], round(stats["valid_pixels"] * 0.04, 2), places=2)
         self.assertEqual(stats["candidate_count"], 1)
         feature = vectors["geojson"]["features"][0]
         ring = feature["geometry"]["coordinates"][0]
