@@ -95,10 +95,11 @@ def _sse_event(event: str, data: Dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False, default=str)}\n\n"
 
 
-async def _with_heartbeats(events):
+async def _with_heartbeats(events, queue=None):
     loop = asyncio.get_running_loop()
     deadline = loop.time() + _EXECUTION_TIMEOUT_SECONDS
-    queue = asyncio.Queue(maxsize=1)
+    if queue is None:
+        queue = asyncio.Queue(maxsize=1)
     consumed = asyncio.Event()
     finished = object()
 
@@ -134,7 +135,8 @@ async def _with_heartbeats(events):
             if isinstance(event, Exception):
                 raise event
             yield event
-            consumed.set()
+            if not isinstance(event, tuple):  # Only SDK events need an acknowledgement.
+                consumed.set()
     finally:
         producer.cancel()
         await asyncio.gather(producer, return_exceptions=True)
@@ -635,6 +637,8 @@ async def stream_agent(
                 else data,
             )
 
+        progress_queue = asyncio.Queue()
+        stream_loop = asyncio.get_running_loop()
         t0 = time.time()
         yield stream_frame("status", {
             "session_id": session_id,
@@ -761,6 +765,9 @@ async def stream_agent(
                 cp_path = str(cp_dir / f"{cp_digest}.json")
 
                 def _tile_progress(ev: Dict[str, Any]) -> None:
+                    completed, total = ev.get("completed"), ev.get("total")
+                    if isinstance(completed, int) and isinstance(total, int) and 0 < completed <= total:
+                        stream_loop.call_soon_threadsafe(progress_queue.put_nowait, (completed, total))
                     logger.info("Tiled progress mission=%s tile=%s (%s/%s)", mission_id_val, ev.get("tile_id"), ev.get("completed"), ev.get("total"))
 
                 _register_web_tools(
@@ -977,8 +984,15 @@ async def stream_agent(
 
             interrupted = False
             try:
-                async with aclosing(_with_heartbeats(run_models())) as events:
+                async with aclosing(_with_heartbeats(run_models(), progress_queue)) as events:
                     async for ev in events:
+                        if isinstance(ev, tuple):
+                            completed, total = ev
+                            yield stream_frame("status", {
+                                "status": "tile_progress", "completed": completed, "total": total,
+                                "message": f"Analyse satellite · {completed}/{total} secteurs traités",
+                            })
+                            continue
                         if ev is None:
                             yield stream_frame("heartbeat", {})
                             continue

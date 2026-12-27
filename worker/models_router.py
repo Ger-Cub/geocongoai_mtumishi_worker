@@ -105,3 +105,13 @@ def test_model_endpoint(req: TestModelRequest) -> Dict[str, Any]:
         "latency": 0.0,
         "preview": "Clé Gemini configurée" if config.gemini_api_key else "GEMINI_API_KEY manquante",
     }
+
+@router.get("/paid-availability")
+def paid_availability(model: str = Query(min_length=1, max_length=200)):
+    """Check the exact tariff before collecting consent. No provider request."""
+    from worker.chat_billing import ChatBilling
+    from types import SimpleNamespace
+    config = load_config()
+    probe = SimpleNamespace(model_name=model, approved_units=1, payment_id="availability")
+    return {"model": model, "available": bool(config.openrouter_api_key and
+            ChatBilling.from_request(config, "availability", probe, model))}

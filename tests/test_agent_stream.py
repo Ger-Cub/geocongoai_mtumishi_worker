@@ -51,6 +51,22 @@ class AgentStreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('"fallback": false', frames)
         self.assertNotIn("event: error", frames)
 
+    async def test_progress_arrives_before_tool_finishes(self):
+        queue = asyncio.Queue()
+        gate = asyncio.Event()
+        async def source():
+            yield "started"
+            loop = asyncio.get_running_loop()
+            await asyncio.to_thread(loop.call_soon_threadsafe, queue.put_nowait, (1, 4))
+            await gate.wait()
+            yield "result"
+        stream = router._with_heartbeats(source(), queue)
+        self.assertEqual(await anext(stream), "started")
+        self.assertEqual(await asyncio.wait_for(anext(stream), 2), (1, 4))
+        gate.set()
+        self.assertEqual(await anext(stream), "result")
+        await stream.aclose()
+
     async def test_timeout_after_tool_calls_keeps_deliverables_and_does_not_retry(self):
         closed = asyncio.Event()
 
