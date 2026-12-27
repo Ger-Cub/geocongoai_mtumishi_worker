@@ -62,7 +62,19 @@ _HEARTBEAT_SECONDS = 20
 _PROGRESS_TIMEOUT_SECONDS = 150
 _EXECUTION_TIMEOUT_SECONDS = 600
 _FREE_ROUTER_MODEL = "openrouter/free"
-_LAST_RESORT_MODEL = "gemini-2.5-flash"
+
+
+def web_model(requested):
+    # Legacy direct Gemini selections must never initiate a paid request.
+    return requested if requested and "/" in requested else _FREE_ROUTER_MODEL
+
+
+def chat_block(model, config):
+    if not getattr(config, "openrouter_api_key", None):
+        return "provider_unconfigured", "Je ne peux pas répondre pour le moment. Vous pouvez réessayer plus tard ou lancer une analyse guidée."
+    if model != _FREE_ROUTER_MODEL and not model.endswith(":free"):
+        return "payment_required", "Ce modèle est payant. La facturation et votre accord doivent être vérifiés avant tout appel. Aucun débit effectué."
+    return None
 _SESSIONS: OrderedDict[tuple[Optional[str], str], MtumishiMemory] = OrderedDict()
 
 
@@ -74,6 +86,8 @@ class AgentStreamRequest(BaseModel):
     session_id: Optional[str] = Field(default=None)
     model_name: Optional[str] = Field(default=None)
     runtime: Optional[str] = Field(default="auto")
+    payment_id: Optional[uuid.UUID] = None
+    approved_units: Optional[int] = Field(default=None, gt=0, le=2147483647, strict=True)
 
 
 def _sse_event(event: str, data: Dict[str, Any]) -> str:
@@ -227,6 +241,11 @@ def _get_or_create_session(
     inst = Mtumishi(client=tool_client, runtime_type=expected_runtime,
                     qgis_rpc_port=qgis_rpc_port, runtime_kwargs=runtime_kwargs,
                     multi_agent=enabled)
+    if expected_runtime == "openrouter":
+        # The web transport must never select another provider or native runtime.
+        from worker.openrouter_client import OpenRouterRuntime
+        inst.runtime = OpenRouterRuntime(model_name=model_name, api_key=openrouter_api_key)
+        inst.planner.runtime = inst.runtime
     web_tools(inst)
     if previous_memory is not None:
         for msg in previous_memory.messages:
@@ -595,8 +614,9 @@ async def stream_agent(
     geometry = context_dict.get("geometry") if isinstance(context_dict, dict) else None
     from worker.web_tools import is_greeting
     simple = not any(context_dict.get(k) for k in ("attachment", "user_question", "gundua_study"))
-    runtime_type = "native" if simple and is_greeting(prompt) else "antigravity"
-    model_name = req.model_name or config.default_model_name
+    direct = not req.model_name and config.default_model_name == "native"
+    runtime_type = "native" if direct else "openrouter"
+    model_name = "native" if direct else web_model(req.model_name or config.default_model_name)
 
     async def event_generator() -> AsyncIterator[str]:
         run_id = str(uuid.uuid4())
@@ -645,6 +665,33 @@ async def stream_agent(
             yield stream_frame("text", {"content": "Pour mesurer l’évolution ou les pertes du couvert forestier, fournissez un polygone GeoJSON ou dessinez la zone dans la carte, puis précisez les deux années à comparer."})
             yield stream_frame("done", {"session_id": session_id, "status": "awaiting_input",
                                         "runtime_used": None, "used_model": None, "fallback": False})
+            return
+
+        prospectivity = ("prospectivité" in prompt.casefold()
+                         and any(t in prompt.casefold() for t in ("réalise", "génère", "identifie", "calcule")))
+        area_request = any(t in prompt.casefold() for t in ("superficie de ma zone", "superficie de cette zone"))
+        if not geometry and simple and (area_request or (prospectivity and "cette zone" in prompt.casefold())):
+            yield stream_frame("status", {"message": "Vérification de la zone d’étude…"})
+            message = "La zone d’étude manque. Dessinez son contour sur la carte ou joignez un polygone GeoJSON."
+            if prospectivity:
+                message += " Aucun calcul de prospectivité, export A3 ou projet QGIS n’a été généré."
+            yield stream_frame("text", {"content": message})
+            yield stream_frame("done", {"session_id": session_id, "status": "awaiting_input",
+                                        "runtime_used": None, "used_model": None, "fallback": False})
+            return
+
+        blocked = None if direct else chat_block(model_name, config)
+        billing = None
+        if blocked and blocked[0] == "payment_required":
+            from worker.chat_billing import ChatBilling
+            billing = ChatBilling.from_request(config, user_id, req, model_name)
+            if billing:
+                blocked = None
+        if blocked:
+            code, message = blocked
+            yield stream_frame("text", {"content": message})
+            yield stream_frame("done", {"status": "awaiting_input", "reason": code,
+                                        "session_id": session_id, "fallback": False, "used_model": None})
             return
 
         # Full agentic streaming path
@@ -772,6 +819,8 @@ async def stream_agent(
                 return agent
 
             mtumishi = create_agent(model_name)
+            if billing:
+                mtumishi.runtime.billing = billing
             ctx = build_context(context_dict)
             runtime_used = mtumishi.runtime_type
             original_messages = getattr(mtumishi.memory, "messages", [])
@@ -779,28 +828,27 @@ async def stream_agent(
             zoom_result_sent = False
             streamed_deliverables: List[Dict[str, Any]] = []
 
+            started_tool = False
             async def run_models():
-                nonlocal mtumishi, runtime_used, used_model, fallback_used
-                can_fallback = runtime_type != "native" and model_name == _FREE_ROUTER_MODEL
+                nonlocal outcome, started_tool
                 async with aclosing(_stream_with_tool_results(mtumishi, execution_prompt, ctx)) as primary:
                     async for event in primary:
-                        if event.type.value in {"tool_call", "tool_result", "text"}:
-                            can_fallback = False
-                        if (
-                            event.type.value == "error" and can_fallback and not pending_questions
-                            and len(mtumishi.memory.steps) == first_new_step
-                        ):
-                            break
-                        yield event
-                    else:
-                        return
-
-                fallback_used = True
-                used_model = _LAST_RESORT_MODEL
-                mtumishi = create_agent(used_model)
-                runtime_used = mtumishi.runtime_type
-                async with aclosing(_stream_with_tool_results(mtumishi, execution_prompt, ctx)) as fallback:
-                    async for event in fallback:
+                        if event.type.value in ("tool_call", "tool_result"):
+                            started_tool = True
+                        if (event.type.value == "error" and not emitted_text and not completed_tools
+                                and len(mtumishi.memory.steps) == first_new_step and not pending_questions
+                                and runtime_type == "openrouter" and not started_tool):
+                            outcome = "awaiting_input"
+                            reason = getattr(mtumishi, "runtime", None)
+                            code = getattr(reason, "last_run_metadata", {}).get("http_status")
+                            if billing:
+                                message = "Appel payant interrompu. Vérifiez le plafond autorisé et le solde avant de réessayer."
+                            elif code in (401, 403):
+                                message = "Je ne peux pas répondre pour le moment. Vous pouvez réessayer plus tard ou lancer une analyse guidée."
+                            else:
+                                message = "Le modèle sélectionné est temporairement indisponible. Réessayez gratuitement ou consultez les modèles payants. Aucun passage au payant sans votre accord."
+                            yield GeoTraceEvent.text(message)
+                            return
                         yield event
 
             async def relay_event(ev):
@@ -1003,6 +1051,12 @@ async def stream_agent(
             marker in "".join(answer) for marker in ("Je n'ai pas compris de demande géoscientifique", "n'ai pas compris")
         ):
             outcome = "awaiting_input"
+        if (prospectivity and fallback_used and outcome in (None, "success", "completed")
+                and not any("gundua" in name or "prospect" in name for name in completed_tools)):
+            outcome = "partial" if completed_tools else "failed"
+            warning = "\n\nAnalyse de prospectivité non confirmée. Vérifiez la zone d’étude et réessayez avec un modèle disponible."
+            answer.append(warning)
+            yield stream_frame("text", {"content": warning})
         pending_deps = [*auth_required_tools, *[t for t in unresolved if t not in auth_required_tools]]
         done_payload = {
             "status": outcome or ("success" if emitted_text or completed_tools else "failed"),
@@ -1016,6 +1070,9 @@ async def stream_agent(
             "attempts": attempts,
             "execution_ms": round((time.time() - t0) * 1000, 2),
         }
+        if billing:
+            done_payload["charged_units"] = billing.charged
+            done_payload["billing_pending"] = billing.pending
         if pending_deps:
             done_payload["pending_dependencies"] = pending_deps
             done_payload["auth_required"] = bool(auth_required_tools)

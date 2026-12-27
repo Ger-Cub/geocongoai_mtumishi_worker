@@ -76,24 +76,20 @@ def fast_chat(req: ChatMessageRequest, authorization: Annotated[Optional[str], H
     if not prompt.strip():
         raise HTTPException(status_code=400, detail="Prompt vide")
 
-    # 1. Vérification intention conversationnelle (salutations, politesse, aide, identité)
+    from worker.openrouter_client import MODEL_UNAVAILABLE_MESSAGE
+    from worker.agent_stream_router import web_model, chat_block
     is_conversational = False
     try:
-        from worker.web_tools import is_greeting
-        is_conversational = bool(is_greeting(prompt)) and not any(
-            (req.context or {}).get(k) for k in ("attachment", "user_question", "gundua_study"))
-    except Exception:
-        pass
-
-    from worker.openrouter_client import MODEL_UNAVAILABLE_MESSAGE
-
-    try:
-        model = req.model_name or config.default_model_name
+        model = web_model(req.model_name or config.default_model_name)
+        blocked = chat_block(model, config)
+        if blocked:
+            return ChatMessageResponse(status="awaiting_input", run_id=str(uuid.uuid4()),
+                mission_id=str(uuid.uuid4()), reply=blocked[1], runtime_used="none", requested_model=model)
         from worker.agent_stream_router import GeoCongoClient
         client = GeoCongoClient(access_token=authorization.partition(" ")[2].strip(),
                                 supabase_url=config.supabase_url, timeout=120.0) if user_id and authorization else None
         mtumishi = _get_or_create_session(
-            "", "native" if is_conversational else "antigravity", model,
+            "", "openrouter", model,
             config.gemini_api_key, config.qgis_rpc_port, getattr(config, "openrouter_api_key", None),
             user_id=user_id, tool_client=client,
         )

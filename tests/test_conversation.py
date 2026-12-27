@@ -13,12 +13,15 @@ class Conversation(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.cache.stop)
 
     async def test_greeting(self):
-        with patch.object(router.asyncio, "to_thread", new=AsyncMock(return_value=None)):
+        from types import SimpleNamespace
+        config = SimpleNamespace(supabase_url="", supabase_service_role_key="", default_model_name="openrouter/free", openrouter_api_key="")
+        with patch.object(router, "load_config", return_value=config), patch.object(router.asyncio, "to_thread", new=AsyncMock(return_value=None)):
             response = await router.stream_agent(router.AgentStreamRequest(prompt="Bonjour"), None)
             frames = "".join([frame async for frame in response.body_iterator])
-        self.assertIn("Bonjour", frames)
-        self.assertIn('"used_model": "native"', frames)
-        self.assertIn('"content": "Bonjour ! Comment puis-je vous aider ?"', frames)
+        self.assertIn("provider_unconfigured", frames)
+        self.assertIn("analyse guidée", frames)
+        self.assertNotIn('"used_model": "native"', frames)
+        self.assertNotIn("OpenRouter", frames)
         for unexpected in ["event: tool_call", "event: error"]:
             self.assertNotIn(unexpected, frames.lower())
         self.assertIsNone(_detect_conversational_intent("Bonjour, analyse Bukavu"))

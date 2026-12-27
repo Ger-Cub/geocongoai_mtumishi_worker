@@ -218,6 +218,76 @@ def _tool_status(result):
     return "success"
 
 
+async def _read_turn(client, payload, api_key, emit, billing=None):
+    """Only execute complete, correlated calls. Never forward private reasoning."""
+    if billing:
+        if not billing.allowed(payload):
+            return {"ok": False, "status_code": 402}
+        payload = {**payload, "stream_options": {"include_usage": True}}
+    usage = None
+    calls = {}
+    fragments = []
+    finished = False
+    pending = ""
+    hidden = False
+    async with client.stream("POST", OPENROUTER_CHAT_URL, headers=_build_headers(api_key),
+                             json={**payload, "stream": True}) as response:
+        if response.status_code != 200:
+            return {"ok": False, "status_code": response.status_code}
+        async for line in response.aiter_lines():
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            chunk = json.loads(data)
+            if chunk.get("usage"):
+                usage = chunk["usage"]
+            if chunk.get("error"):
+                return {"ok": False, "status_code": 502}
+            for choice in chunk.get("choices") or []:
+                delta = choice.get("delta") or {}
+                if delta.get("content"):
+                    pending += delta["content"]
+                    while pending:
+                        tag = "</think>" if hidden else "<think>"
+                        pos = pending.lower().find(tag)
+                        if pos < 0:
+                            keep = next((n for n in range(len(tag)-1, 0, -1)
+                                         if pending.lower().endswith(tag[:n])), 0)
+                            pos = len(pending) - keep
+                        else:
+                            keep = -1
+                        if pos and not hidden:
+                            fragments.append(pending[:pos])
+                            emit(GeoTraceEvent.text(pending[:pos]))
+                        pending = pending[pos:]
+                        if keep >= 0:
+                            break
+                        hidden = not hidden
+                        pending = pending[len(tag):]
+                for part in delta.get("tool_calls") or []:
+                    idx = part["index"]
+                    call = calls.setdefault(idx, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                    call["id"] += part.get("id") or ""
+                    for k in ("name", "arguments"):
+                        call["function"][k] += (part.get("function") or {}).get(k) or ""
+                    if part.get("function", {}).get("name"):
+                        emit(GeoTraceEvent.status("Préparation de l’appel d’outil…"))
+                if choice.get("finish_reason"):
+                    finished = choice["finish_reason"] in ("stop", "tool_calls")
+    if billing:
+        billing.record(usage)
+        if not usage:
+            return {"ok": False, "status_code": 502}
+    if not finished or hidden or pending or len(set(c["id"] for c in calls.values())) != len(calls):
+        return {"ok": False, "status_code": 502}
+    for call in calls.values():
+        if not call["id"] or not call["function"]["name"] or not isinstance(json.loads(call["function"]["arguments"]), dict):
+            return {"ok": False, "status_code": 502}
+    return {"ok": True, "message": {"content": "".join(fragments), "tool_calls": list(calls.values())}}
+
+
 class OpenRouterRuntime(BaseRuntime):
     """Runtime agentique utilisant OpenRouter avec le modèle choisi par l’utilisateur."""
 
@@ -360,64 +430,25 @@ class OpenRouterRuntime(BaseRuntime):
             if openai_tools:
                 payload["tools"] = openai_tools
 
-            response = await client.post(
-                OPENROUTER_CHAT_URL,
-                headers=_build_headers(self.api_key),
-                json=payload,
-            )
-
-            # Si le modèle ne supporte pas `tools`, retenter sans outils avant d'abandonner
-            if response.status_code in (400, 404) and openai_tools:
-                err_lower = _extract_error_message(response).lower()
-                if "tool" in err_lower or "function" in err_lower:
-                    payload.pop("tools", None)
-                    openai_tools = []
-                    response = await client.post(
-                        OPENROUTER_CHAT_URL,
-                        headers=_build_headers(self.api_key),
-                        json=payload,
-                    )
-
-            if response.status_code != 200:
-                return {
-                    "ok": False,
-                    "status_code": response.status_code,
-                    "error": _extract_error_message(response),
-                }
-
-            body = response.json()
-            choices = body.get("choices") or []
-            if not choices:
-                return {"ok": False, "status_code": 502, "error": "Réponse OpenRouter sans choix."}
-
-            message = choices[0].get("message") or {}
+            if on_event is not None:
+                on_event(GeoTraceEvent.status(f"Attente du modèle · tour {_ + 1}"))
+                turn = await _read_turn(client, payload, self.api_key, on_event, getattr(self, "billing", None))
+                if not turn["ok"]:
+                    return turn
+                message = turn["message"]
+            else:
+                response = await client.post(OPENROUTER_CHAT_URL, headers=_build_headers(self.api_key), json=payload)
+                if response.status_code != 200:
+                    return {"ok": False, "status_code": response.status_code}
+                choices = response.json().get("choices") or []
+                if not choices:
+                    return {"ok": False, "status_code": 502}
+                message = choices[0].get("message") or {}
             tool_calls = message.get("tool_calls") or []
             raw_content = (message.get("content") or "").strip()
 
-            # Extraire les pensées / raisonnements (OpenRouter reasoning, reasoning_content ou balises <think>)
-            reasoning_parts: List[str] = []
-            for r_key in ("reasoning", "reasoning_content"):
-                r_val = message.get(r_key)
-                if isinstance(r_val, str) and r_val.strip():
-                    reasoning_parts.append(r_val.strip())
-
-            think_matches = re.findall(r"<think>(.*?)</think>", raw_content, flags=re.DOTALL | re.IGNORECASE)
-            for tm in think_matches:
-                if tm.strip():
-                    reasoning_parts.append(tm.strip())
-            content = re.sub(r"<think>.*?</think>", "", raw_content, flags=re.DOTALL | re.IGNORECASE).strip()
-
-            if on_event is not None:
-                for rp in reasoning_parts:
-                    on_event(GeoTraceEvent.thought(rp))
-
+            content = re.sub(r"<think>.*?(?:</think>|$)", "", raw_content, flags=re.DOTALL | re.IGNORECASE).strip()
             if tool_calls:
-                if on_event is not None and content:
-                    on_event(GeoTraceEvent.thought(content))
-                elif on_event is not None and not reasoning_parts:
-                    tool_names = ", ".join((tc.get("function") or {}).get("name", "outil") for tc in tool_calls)
-                    on_event(GeoTraceEvent.thought(f"Appel des outils : {tool_names}"))
-
                 messages.append({
                     "role": "assistant",
                     "content": content or "",
@@ -438,7 +469,7 @@ class OpenRouterRuntime(BaseRuntime):
                                     "adjustment": "Appel déjà en échec. Corrige les paramètres ou demande une précision."}
                     else:
                         if on_event is not None:
-                            on_event(GeoTraceEvent.tool_call(tool=t_name, args=parsed_args))
+                            on_event(GeoTraceEvent.tool_call(tool=t_name, args=parsed_args, call_id=tc.get("id")))
                         tool_res = await self._execute_tool(
                             tool_map, t_name, raw_args, context, memory, step_sink
                         )
@@ -446,7 +477,7 @@ class OpenRouterRuntime(BaseRuntime):
                         if res_status == "error":
                             failed_calls[key] = tool_res
                         if on_event is not None:
-                            on_event(GeoTraceEvent.tool_result(tool=t_name, result=tool_res, status=res_status))
+                            on_event(GeoTraceEvent.tool_result(tool=t_name, result=tool_res, status=res_status, call_id=tc.get("id")))
                             if res_status == "awaiting_user_response" or (
                                 t_name == "gundua_analyse_deterministe" and res_status == "error"
                                 and tool_res.get("error_code")
@@ -490,7 +521,7 @@ class OpenRouterRuntime(BaseRuntime):
                     outcome = await self._run_candidate(
                         client, model, initial_messages, tools, context, memory, steps, on_event=on_event,
                     )
-                except httpx.HTTPError as exc:
+                except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
                     outcome = {"status_code": 502, "error": str(exc)}
 
             if outcome.get("ok"):
@@ -500,8 +531,8 @@ class OpenRouterRuntime(BaseRuntime):
                     memory.add_message("assistant", content)
                 return {"summary": content, "steps": steps, "qgis_scripts": [],
                         "status": "success", "metadata": metadata}
-            logger.warning("OpenRouter model %s failed (%s): %s",
-                           model, outcome.get("status_code"), outcome.get("error"))
+            metadata["http_status"] = outcome.get("status_code")
+            logger.warning("OpenRouter model %s failed (%s)", model, metadata["http_status"])
 
         return {"summary": MODEL_UNAVAILABLE_MESSAGE, "steps": steps, "qgis_scripts": [],
                 "status": "failed", "metadata": metadata}
@@ -561,7 +592,14 @@ class OpenRouterRuntime(BaseRuntime):
 
         async def execute() -> Dict[str, Any]:
             try:
-                return await self._execute(prompt, tools, context, memory, events.put_nowait)
+                async def run():
+                    return await self._execute(prompt, tools, context, memory, events.put_nowait)
+                if getattr(self, "billing", None):
+                    try:
+                        return await self.billing.run(run)
+                    except (httpx.HTTPError, ValueError):
+                        return {"status": "failed"}
+                return await run()
             finally:
                 events.put_nowait(None)
 
@@ -580,14 +618,6 @@ class OpenRouterRuntime(BaseRuntime):
         if result.get("status") == "failed":
             yield GeoTraceEvent.error(MODEL_UNAVAILABLE_MESSAGE)
             return
-
-        summary = result.get("summary") or ""
-        if summary:
-            yield GeoTraceEvent.text(
-                summary,
-                model=used_model,
-                used_model=used_model,
-            )
 
         yield GeoTraceEvent.status(
             "Terminé avec succès",

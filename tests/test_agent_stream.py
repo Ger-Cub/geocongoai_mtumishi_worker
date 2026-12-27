@@ -27,7 +27,7 @@ class AgentStreamTests(unittest.IsolatedAsyncioTestCase):
                     yield event
 
         config = SimpleNamespace(supabase_url="", supabase_service_role_key="", gemini_api_key="",
-                                 qgis_rpc_port=65534, openrouter_api_key="", default_model_name="openrouter/free")
+                                 qgis_rpc_port=65534, openrouter_api_key="offline", default_model_name="openrouter/free")
         with patch.object(router, "load_config", return_value=config), \
              patch.object(router.asyncio, "to_thread", new=AsyncMock(return_value=None)), \
              patch.object(router, "_get_or_create_session", side_effect=create_agent), \
@@ -37,7 +37,7 @@ class AgentStreamTests(unittest.IsolatedAsyncioTestCase):
             frames = [frame async for frame in response.body_iterator]
         return models, "".join(frames)
 
-    async def test_router_failure_before_tools_uses_standard(self):
+    async def test_router_failure_before_tools_pauses_without_paid_or_native_fallback(self):
         async def primary():
             yield GeoTraceEvent.error("Routeur indisponible")
 
@@ -45,9 +45,10 @@ class AgentStreamTests(unittest.IsolatedAsyncioTestCase):
             yield GeoTraceEvent.text("Réponse du secours")
 
         models, frames = await self.run_stream(primary, fallback)
-        self.assertEqual(models, ["openrouter/free", "gemini-2.5-flash"])
-        self.assertIn("Réponse du secours", frames)
-        self.assertIn('"fallback": true', frames)
+        self.assertEqual(models, ["openrouter/free"])
+        self.assertNotIn("Réponse du secours", frames)
+        self.assertIn("awaiting_input", frames)
+        self.assertIn('"fallback": false', frames)
         self.assertNotIn("event: error", frames)
 
     async def test_timeout_after_tool_calls_keeps_deliverables_and_does_not_retry(self):
@@ -170,7 +171,7 @@ class NativeStatusTests(unittest.IsolatedAsyncioTestCase):
     async def test_contract(self):
         import json
         config = SimpleNamespace(supabase_url="", supabase_service_role_key="", gemini_api_key="",
-                                 qgis_rpc_port=65534, openrouter_api_key="", default_model_name="openrouter/free")
+                                 qgis_rpc_port=65534, openrouter_api_key="", default_model_name="native")
         examples = [
             ("Bonjour", "success"),
             ("Analyse la perte forestière à Kolwezi en hectares", "awaiting_input"),
@@ -193,7 +194,7 @@ class NativeStatusTests(unittest.IsolatedAsyncioTestCase):
     async def test_dbscan_without_pekua(self):
         import json
         config = SimpleNamespace(supabase_url="", supabase_service_role_key="", gemini_api_key="",
-                                 qgis_rpc_port=65534, openrouter_api_key="", default_model_name="openrouter/free")
+                                 qgis_rpc_port=65534, openrouter_api_key="", default_model_name="native")
         metadata = dict(crs="EPSG:32735", horizontal_unit="m", vertical_unit="m",
                         collars=[dict(hole_id="DH_A", x=500000, y=9200000, z=1200, dip=-90, azimuth=0)],
                         assays=[dict(hole_id="DH_A", from_m=i, to_m=i+2, cu_pct=1.2) for i in range(0, 8, 2)])
@@ -214,6 +215,15 @@ class NativeStatusTests(unittest.IsolatedAsyncioTestCase):
         for name in ("pekua_search_researchers", "pekua_check_regulatory_compliance",
                      "pekua_search_documents", "pekua_ask_rag", "pekua_search_catalog"):
             self.assertEqual(agent.registry.get_tool(name).execute(query="cuivre")["status"], "auth_required")
+
+    def test_missing_zone_before_model_or_tools(self):
+        from fastapi.testclient import TestClient
+        from worker.app import app
+        for prompt in ("Réalise une étude de prospectivité minérale sur cette zone", "Quelle est la superficie de ma zone ?"):
+            response = TestClient(app).post("/api/v1/agent/stream", json={"prompt": prompt})
+            self.assertIn("awaiting_input", response.text)
+            self.assertNotIn("event: tool_call", response.text)
+            self.assertIn("GeoJSON", response.text)
 
     def test_forest_cover_without_geometry_returns_awaiting_input(self):
         from fastapi.testclient import TestClient
