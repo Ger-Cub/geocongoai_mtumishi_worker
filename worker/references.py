@@ -1,6 +1,7 @@
 """A fresh passage registry for each answer, shared only across its tool calls."""
 import ast
 import hashlib
+import html
 import json
 import re
 from threading import Lock
@@ -38,9 +39,19 @@ def _unwrap_serialized_excerpt(raw):
 
 def clean_excerpt_text(raw, max_len=900):
     text, _ = _unwrap_serialized_excerpt(raw)
+    text = html.unescape(text)
     text = text.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\t", " ")
     text = re.sub(r"\n{3,}", "\n\n", text).strip()
-    return text[:max_len]
+    if len(text) <= max_len:
+        return text
+    window = text[:max_len]
+    last_end = max(window.rfind(". "), window.rfind("! "), window.rfind("? "), window.rfind(".\n"))
+    if last_end >= int(max_len * 0.45):
+        return window[: last_end + 1].strip()
+    last_space = window.rfind(" ")
+    if last_space >= int(max_len * 0.5):
+        return f"{window[:last_space].strip()}…"
+    return f"{window.strip()}…"
 
 
 def _coerce_page(val):
