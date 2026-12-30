@@ -38,9 +38,11 @@ from worker.resume_cache import (
     effective_project,
     install_branch_wrappers,
     mark_mission_cancelled,
+    register_mission_state,
 )
 from worker.gundua_tiled import analyze_forest_change_tiled, plan_tiled_grid
 from geocongoai.mtumishi.runtimes.openrouter import is_openrouter_model
+from worker.model_health import MODEL_HEALTH_REGISTRY, classify_interruption_reason
 from worker.web_tools import web_tools, WebTools
 from worker.pekua import register_pekua_tools
 from worker.qgis_engine import register_qgis_engine_tools
@@ -1000,6 +1002,9 @@ async def stream_agent(
                         yield stream_frame("error", {"message": detail})
 
             interrupted = False
+            timed_out = False
+            last_http_status: Optional[int] = None
+            last_error_text = ""
             try:
                 async with aclosing(_with_heartbeats(run_models(), progress_queue)) as events:
                     async for ev in events:
@@ -1015,16 +1020,20 @@ async def stream_agent(
                             continue
                         if ev.type.value == "error" and "Bascule vers le runtime natif" not in str(ev.content):
                             interrupted = True
+                            last_error_text = str(ev.content or "")
+                            last_http_status = getattr(getattr(mtumishi, "runtime", None), "last_run_metadata", {}).get("http_status")
                         async for frame in relay_event(ev):
                             yield frame
                         if pending_questions and ev.type.value == "tool_result":
                             break
             except TimeoutError:
                 interrupted = True
+                timed_out = True
                 logger.warning("Mtumishi SSE execution timed out session=%s model=%s", session_id, used_model)
                 yield stream_frame("error", {"message": "Le délai d’exécution de Mtumishi est dépassé."})
-            except Exception:
+            except Exception as exc:
                 interrupted = True
+                last_error_text = str(exc)
                 logger.exception("Error during Mtumishi execution session=%s", session_id)
                 yield stream_frame("error", {"message": "L’exécution de Mtumishi a été interrompue."})
 
@@ -1089,17 +1098,56 @@ async def stream_agent(
             answer.append(warning)
             yield stream_frame("text", {"content": warning})
         pending_deps = [*auth_required_tools, *[t for t in unresolved if t not in auth_required_tools]]
+        exec_ms = round((time.time() - t0) * 1000, 2)
+        final_status = outcome or ("success" if emitted_text or completed_tools else "failed")
+        interruption_reason = classify_interruption_reason(
+            outcome=final_status,
+            http_status=last_http_status,
+            timed_out=timed_out,
+            interrupted=interrupted,
+            error_text=last_error_text,
+            auth_required=bool(auth_required_tools),
+            pending_questions=bool(pending_questions),
+            unresolved_tools=bool(unresolved),
+        )
+        if used_model and used_model != "native":
+            provider_name = "OpenRouter" if "/" in str(used_model) else "Google"
+            if interruption_reason is None and final_status in ("success", "completed"):
+                MODEL_HEALTH_REGISTRY.record_success(str(used_model), exec_ms, provider=provider_name)
+            elif interruption_reason in ("model_unavailable", "model_rate_limited", "provider_error", "model_timeout", "tool_incompatible"):
+                MODEL_HEALTH_REGISTRY.record_failure(
+                    str(used_model),
+                    provider=provider_name,
+                    http_status=429 if interruption_reason == "model_rate_limited" else (last_http_status or 503),
+                    incompatible_tools=(interruption_reason == "tool_incompatible"),
+                    reason=last_error_text[:180] or interruption_reason,
+                )
+        recoverable = final_status in ("partial", "failed") and interruption_reason in (
+            "model_unavailable",
+            "model_rate_limited",
+            "provider_error",
+            "model_timeout",
+            "context_limit",
+            "tool_incompatible",
+        )
+        if recoverable:
+            register_mission_state(owner_scope, project_scope, mission_id, mission_fp)
         done_payload = {
-            "status": outcome or ("success" if emitted_text or completed_tools else "failed"),
+            "status": final_status,
             "multi_agent_enabled": bool(getattr(mtumishi, "multi_agent_enabled", False)),
             "session_id": session_id,
+            "mission_id": mission_id,
             **(references.finish("".join(answer)) if references else {}),
             "runtime_used": runtime_used,
             "used_model": used_model,
             "requested_model": model_name,
             "fallback": fallback_used,
             "attempts": attempts,
-            "execution_ms": round((time.time() - t0) * 1000, 2),
+            "execution_ms": exec_ms,
+            "completed_steps": sorted(completed_tools),
+            "recoverable": recoverable,
+            **({"interruption_reason": interruption_reason} if interruption_reason else {}),
+            **({"partial_answer": "".join(answer)} if recoverable and answer else {}),
         }
         if billing:
             done_payload["charged_units"] = billing.charged

@@ -30,7 +30,17 @@ def canonical_input_fingerprint(
     clean_ctx = {
         k: v
         for k, v in (context_dict or {}).items()
-        if k not in ("resume_mission_id", "resume_branch", "conversation_history")
+        if k not in (
+            "resume_mission_id",
+            "resume_branch",
+            "conversation_history",
+            "recovery_mode",
+            "completed_steps",
+            "partial_answer",
+            "previous_model",
+            "previous_charged_units",
+            "previous_steps",
+        )
     }
     payload = {
         "prompt": prompt,
@@ -62,6 +72,25 @@ def is_reusable_tool_result(res: Any) -> bool:
         if status and status not in ("success", "completed"):
             return False
     return True
+
+
+def register_mission_state(
+    owner_scope: str,
+    project_scope: str,
+    mission_id: str,
+    mission_fp: str,
+) -> None:
+    """Ensure a recoverable mission exists in _COMPLETED_MISSIONS even before any tool finishes."""
+    key = (owner_scope, project_scope, mission_id)
+    entry = _COMPLETED_MISSIONS.setdefault(
+        key,
+        {"mission_fingerprint": mission_fp, "branches": {}, "cancelled": False},
+    )
+    if not entry.get("mission_fingerprint"):
+        entry["mission_fingerprint"] = mission_fp
+    _COMPLETED_MISSIONS.move_to_end(key)
+    while len(_COMPLETED_MISSIONS) > _MAX_MISSIONS:
+        _COMPLETED_MISSIONS.popitem(last=False)
 
 
 def mark_mission_cancelled(owner_scope: str, project_scope: str, mission_id: str) -> None:
